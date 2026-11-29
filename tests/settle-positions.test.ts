@@ -1,5 +1,9 @@
 import { assertEquals } from "jsr:@std/assert";
-import type { ClosePositionInput, OpenPosition } from "@lotso-trading/shared";
+import type {
+    BatchWhaleTradeResolutionsInput,
+    ClosePositionInput,
+    OpenPosition,
+} from "@lotso-trading/shared";
 import { SettlePositionsUseCase } from "../src/application/use-cases/settle-positions.use-case.ts";
 import type { IApiClientPort } from "../src/domain/ports/api-client.port.ts";
 
@@ -208,6 +212,85 @@ Deno.test("SettlePositionsUseCase - clôture un marché annulé 50/50 en RESOLVE
         assertEquals(closeCall.payload.closeReason, "RESOLVED_CANCELLED");
         assertEquals(closeCall.payload.payoutPricePerShare, 0.5);
         assertEquals(closeCall.payload.settledPayoutUsdc, 10.46);
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+Deno.test("SettlePositionsUseCase - réconcilie aussi les marchés des rejets/baleines (résolus + cours ouverts)", async () => {
+    const originalFetch = globalThis.fetch;
+    let syncedPayload: BatchWhaleTradeResolutionsInput | null = null;
+
+    const mockApiClient: IApiClientPort = {
+        getActiveTargets: () => Promise.resolve([]),
+        getBotConfig: () => Promise.reject(new Error("not used")),
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: () => Promise.resolve([]),
+        recordTrade: () => Promise.reject(new Error("not used")),
+        closePosition: () => Promise.resolve(null),
+        getUnresolvedWhaleTradeMarkets: () =>
+            Promise.resolve([
+                {
+                    conditionId:
+                        "0xclosed1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+                    outcomeLabel: "Yes",
+                    marketSlug: "m-closed",
+                },
+                {
+                    conditionId:
+                        "0xopen1234567890abcdef1234567890abcdef1234567890abcdef1234567890ab",
+                    outcomeLabel: "Yes",
+                    marketSlug: "m-open",
+                },
+            ]),
+        syncWhaleTradeResolutions: (payload) => {
+            syncedPayload = payload;
+            return Promise.resolve({ updatedCount: payload.items.length });
+        },
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+
+    globalThis.fetch = ((url: string | URL | Request) => {
+        const urlStr = String(url);
+        if (urlStr.includes("clob.polymarket.com/markets/0xclosed")) {
+            return Promise.resolve(
+                new Response(
+                    JSON.stringify({
+                        closed: true,
+                        tokens: [{ outcome: "Yes", winner: true }],
+                    }),
+                    { status: 200 }
+                )
+            );
+        }
+        if (urlStr.includes("clob.polymarket.com/markets/0xopen")) {
+            return Promise.resolve(
+                new Response(
+                    JSON.stringify({
+                        closed: false,
+                        tokens: [
+                            { outcome: "Yes", winner: false, price: 0.72 },
+                            { outcome: "No", winner: false, price: 0.28 },
+                        ],
+                    }),
+                    { status: 200 }
+                )
+            );
+        }
+        return Promise.resolve(new Response("[]", { status: 200 }));
+    }) as typeof fetch;
+
+    try {
+        const useCase = new SettlePositionsUseCase(mockApiClient);
+        await useCase.execute();
+
+        const resolved = syncedPayload as unknown as BatchWhaleTradeResolutionsInput;
+        assertEquals(resolved.items.length, 2);
+        assertEquals(resolved.items[0]?.isClosed, true);
+        assertEquals(resolved.items[0]?.winningOutcome, "Yes");
+        assertEquals(resolved.items[1]?.isClosed, false);
+        assertEquals(resolved.items[1]?.currentMarketPrice, 0.72);
     } finally {
         globalThis.fetch = originalFetch;
     }

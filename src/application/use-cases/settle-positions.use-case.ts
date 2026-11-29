@@ -1,4 +1,4 @@
-import type { ClosePositionInput, OpenPosition } from "@lotso-trading/shared";
+import type { BatchWhaleTradeResolutionItem, ClosePositionInput } from "@lotso-trading/shared";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
 
 export interface SettlePositionsResult {
@@ -7,11 +7,20 @@ export interface SettlePositionsResult {
     readonly redeemableConditionIds: string[];
 }
 
+interface MarketResolutionTarget {
+    conditionId: string;
+    assetAddress?: string;
+    outcomeLabel?: string;
+    marketSlug?: string;
+    endDate?: string;
+}
+
 interface MarketResolutionCheck {
     isClosed: boolean;
     resolutionType: "WIN_LOSS" | "CANCELLED" | null;
     winningOutcome: string | null;
     payoutPricePerShare?: number;
+    currentMarketPrice?: number;
     endDate?: string;
 }
 
@@ -45,12 +54,15 @@ export class SettlePositionsUseCase {
         let settledCount = 0;
         const wonConditionIds: string[] = [];
         const redeemableConditionIds: string[] = [];
+        const resolutionCache = new Map<string, MarketResolutionCheck>();
 
         for (const pos of openPositions) {
             if (!pos.conditionId || pos.conditionId === "0x") continue;
             if (pos.status === "CLOSED" || pos.totalShares <= 0) continue;
 
             const resolution = await this.checkMarketResolution(pos);
+            const cacheKey = `${pos.conditionId.toLowerCase()}:${pos.outcomeLabel.trim().toLowerCase()}`;
+            resolutionCache.set(cacheKey, resolution);
             if (!resolution.isClosed || !resolution.resolutionType) {
                 continue;
             }
@@ -107,16 +119,110 @@ export class SettlePositionsUseCase {
             }
         }
 
+        await this.reconcileWhaleTradeMarkets(resolutionCache);
+
         return { settledCount, wonConditionIds, redeemableConditionIds };
     }
 
-    private async checkMarketResolution(pos: OpenPosition): Promise<MarketResolutionCheck> {
+    private async reconcileWhaleTradeMarkets(
+        cache: Map<string, MarketResolutionCheck>
+    ): Promise<void> {
+        if (
+            !this.apiClient.getUnresolvedWhaleTradeMarkets ||
+            !this.apiClient.syncWhaleTradeResolutions
+        ) {
+            return;
+        }
+
+        try {
+            const markets = await this.apiClient.getUnresolvedWhaleTradeMarkets(30);
+            if (markets.length === 0) return;
+
+            const updates: BatchWhaleTradeResolutionItem[] = [];
+            const conditionCheckCache = new Map<string, MarketResolutionCheck>();
+
+            for (const [key, val] of cache.entries()) {
+                const cond = key.split(":")[0];
+                if (cond && val.isClosed) {
+                    conditionCheckCache.set(cond, val);
+                }
+            }
+
+            for (const market of markets) {
+                if (!market.conditionId || market.conditionId === "0x") continue;
+                const normCond = market.conditionId.toLowerCase();
+                const normOutcome = (market.outcomeLabel || "Yes").trim().toLowerCase();
+                const cacheKey = `${normCond}:${normOutcome}`;
+
+                let resolution = cache.get(cacheKey);
+                if (!resolution) {
+                    const sameCondClosed = conditionCheckCache.get(normCond);
+                    if (sameCondClosed && sameCondClosed.resolutionType === "WIN_LOSS") {
+                        resolution = sameCondClosed;
+                    } else {
+                        resolution = await this.checkMarketResolution({
+                            conditionId: market.conditionId,
+                            assetAddress: market.assetAddress,
+                            outcomeLabel: market.outcomeLabel,
+                            marketSlug: market.marketSlug,
+                        });
+                        cache.set(cacheKey, resolution);
+                        if (resolution.isClosed) {
+                            conditionCheckCache.set(normCond, resolution);
+                        }
+                    }
+                }
+
+                if (resolution.isClosed && resolution.resolutionType) {
+                    updates.push({
+                        conditionId: market.conditionId,
+                        assetAddress: market.assetAddress,
+                        outcomeLabel: market.outcomeLabel,
+                        isClosed: true,
+                        resolutionType: resolution.resolutionType,
+                        ...(resolution.winningOutcome
+                            ? { winningOutcome: resolution.winningOutcome }
+                            : {}),
+                        ...(resolution.payoutPricePerShare !== undefined
+                            ? { payoutPricePerShare: resolution.payoutPricePerShare }
+                            : {}),
+                        ...(resolution.endDate ? { endDate: resolution.endDate } : {}),
+                        resolvedAt: Date.now(),
+                    });
+                } else if (
+                    resolution.currentMarketPrice !== undefined &&
+                    resolution.currentMarketPrice > 0 &&
+                    resolution.currentMarketPrice < 1
+                ) {
+                    updates.push({
+                        conditionId: market.conditionId,
+                        assetAddress: market.assetAddress,
+                        outcomeLabel: market.outcomeLabel,
+                        isClosed: false,
+                        currentMarketPrice: resolution.currentMarketPrice,
+                    });
+                }
+            }
+
+            if (updates.length > 0) {
+                await this.apiClient.syncWhaleTradeResolutions({ items: updates });
+            }
+        } catch (err: unknown) {
+            console.warn("[SettlePositions] Échec réconciliation marchés whale_trades:", err);
+        }
+    }
+
+    private async checkMarketResolution(
+        pos: MarketResolutionTarget
+    ): Promise<MarketResolutionCheck> {
         let isClosed = false;
         let resolutionType: "WIN_LOSS" | "CANCELLED" | null = null;
         let winningOutcome: string | null = null;
         let payoutPricePerShare: number | undefined;
+        let currentMarketPrice: number | undefined;
         let resolvedEndDate = pos.endDate;
         let clobCancelledCandidate: { payoutPricePerShare: number } | null = null;
+        const targetOutcomeLabel = (pos.outcomeLabel || "Yes").trim().toLowerCase();
 
         const isHexConditionId = pos.conditionId.startsWith("0x") && pos.conditionId.length >= 64;
         const isTokenIdDecimal = !isHexConditionId && /^\d+$/.test(pos.conditionId);
@@ -164,9 +270,7 @@ export class SettlePositionsUseCase {
 
                         if (allMidSplit) {
                             const matched = data.tokens.find(
-                                (t) =>
-                                    t.outcome?.trim().toLowerCase() ===
-                                    pos.outcomeLabel.trim().toLowerCase()
+                                (t) => t.outcome?.trim().toLowerCase() === targetOutcomeLabel
                             );
                             const matchedPrice = matched ? Number(matched.price) : 0.5;
                             clobCancelledCandidate = {
@@ -176,6 +280,14 @@ export class SettlePositionsUseCase {
                                         : 0.5,
                             };
                         }
+                    }
+                } else if (Array.isArray(data?.tokens)) {
+                    const matched = data.tokens.find(
+                        (t) => t.outcome?.trim().toLowerCase() === targetOutcomeLabel
+                    );
+                    const p = matched?.price !== undefined ? Number(matched.price) : NaN;
+                    if (Number.isFinite(p) && p > 0 && p < 1) {
+                        currentMarketPrice = p;
                     }
                 }
             }
@@ -272,7 +384,7 @@ export class SettlePositionsUseCase {
                                             const posIdx = outcomes.findIndex(
                                                 (o: unknown) =>
                                                     String(o).trim().toLowerCase() ===
-                                                    pos.outcomeLabel.trim().toLowerCase()
+                                                    targetOutcomeLabel
                                             );
                                             const matchedPrice =
                                                 posIdx >= 0 ? numericPrices[posIdx] : undefined;
@@ -308,6 +420,7 @@ export class SettlePositionsUseCase {
             resolutionType,
             winningOutcome,
             payoutPricePerShare,
+            currentMarketPrice,
             endDate: resolvedEndDate,
         };
     }

@@ -87,6 +87,8 @@ export class DryRunExecutorAdapter implements IExecutorPort {
             slippagePercent,
             shares,
             costUsdc: actualCost,
+            whaleShares: trade.sizeShares,
+            whaleSizeUsdc: trade.sizeUsdc,
             status: "FILLED",
             isDryRun: true,
             executedAt: Date.now(),

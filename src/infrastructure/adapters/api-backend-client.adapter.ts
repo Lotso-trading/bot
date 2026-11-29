@@ -1,10 +1,13 @@
 import {
+    type BatchWhaleTradeResolutionsInput,
     type ClosePositionInput,
     DEFAULT_RISK_CONFIG,
     type ExecutedTrade,
     type OpenPosition,
     type RiskConfig,
     type TargetTrader,
+    type UnresolvedWhaleTradeMarket,
+    type WhaleTradeRecord,
 } from "@lotso-trading/shared";
 import axios from "axios";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
@@ -202,6 +205,51 @@ export class ApiBackendClientAdapter implements IApiClientPort {
                 err
             );
             return null;
+        }
+    }
+
+    async recordWhaleTrade(trade: WhaleTradeRecord): Promise<WhaleTradeRecord | null> {
+        try {
+            const res = await axios.post<{ success: boolean; data?: WhaleTradeRecord }>(
+                `${this.baseUrl}/api/whale-trades`,
+                trade,
+                { timeout: 5000 }
+            );
+            return res.data?.data ?? null;
+        } catch (err: unknown) {
+            console.warn("[ApiClient] Erreur lors de l'enregistrement du trade baleine:", err);
+            return null;
+        }
+    }
+
+    async getUnresolvedWhaleTradeMarkets(limit = 30): Promise<UnresolvedWhaleTradeMarket[]> {
+        try {
+            const res = await axios.get<{
+                success: boolean;
+                data?: UnresolvedWhaleTradeMarket[];
+            }>(`${this.baseUrl}/api/whale-trades/unresolved-markets`, {
+                params: { limit },
+                timeout: 5000,
+            });
+            return Array.isArray(res.data?.data) ? res.data.data : [];
+        } catch (err: unknown) {
+            console.warn("[ApiClient] Erreur récupération marchés ouverts des baleines:", err);
+            return [];
+        }
+    }
+
+    async syncWhaleTradeResolutions(
+        payload: BatchWhaleTradeResolutionsInput
+    ): Promise<{ updatedCount: number }> {
+        try {
+            const res = await axios.post<{
+                success: boolean;
+                data?: { updatedCount: number };
+            }>(`${this.baseUrl}/api/whale-trades/resolutions`, payload, { timeout: 8000 });
+            return res.data?.data ?? { updatedCount: 0 };
+        } catch (err: unknown) {
+            console.warn("[ApiClient] Erreur synchronisation résolutions des baleines:", err);
+            return { updatedCount: 0 };
         }
     }
 }

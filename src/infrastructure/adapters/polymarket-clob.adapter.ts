@@ -176,6 +176,8 @@ export class PolymarketClobAdapter implements IExecutorPort {
             slippagePercent,
             shares,
             costUsdc: Math.round(shares * marketPrice * 100) / 100,
+            whaleShares: trade.sizeShares,
+            whaleSizeUsdc: trade.sizeUsdc,
             orderId: String(orderId),
             status: "FILLED",
             isDryRun: false,

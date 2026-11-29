@@ -1,9 +1,12 @@
 import type {
+    BatchWhaleTradeResolutionsInput,
     ClosePositionInput,
     ExecutedTrade,
     OpenPosition,
     RiskConfig,
     TargetTrader,
+    UnresolvedWhaleTradeMarket,
+    WhaleTradeRecord,
 } from "@lotso-trading/shared";
 
 export interface IApiClientPort {
@@ -20,6 +23,11 @@ export interface IApiClientPort {
         totalSettledPayoutUsdc?: number;
     } | null>;
     recordTrade(trade: ExecutedTrade): Promise<ExecutedTrade>;
+    recordWhaleTrade?(trade: WhaleTradeRecord): Promise<WhaleTradeRecord | null>;
+    getUnresolvedWhaleTradeMarkets?(limit?: number): Promise<UnresolvedWhaleTradeMarket[]>;
+    syncWhaleTradeResolutions?(
+        payload: BatchWhaleTradeResolutionsInput
+    ): Promise<{ updatedCount: number }>;
     getUnredeemedWinningPositions?(): Promise<OpenPosition[]>;
     recordPositionRedeemed?(
         conditionId: string,

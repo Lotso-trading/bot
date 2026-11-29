@@ -1575,3 +1575,123 @@ Deno.test("ReplicateTradeUseCase - applique les nouveaux garde-fous (perte/jour,
     );
     assertEquals(sellIgnored, null);
 });
+
+Deno.test("ReplicateTradeUseCase - persiste tous les trades baleines (pause, rejet throttlé, vente sans position) avec mise théorique", async () => {
+    const { ReplicateTradeUseCase } = await import(
+        "../src/application/use-cases/replicate-trade.use-case.ts"
+    );
+
+    const recordedWhaleTrades: Array<{
+        detectedTradeId: string;
+        botAction: string;
+        intendedOrderUsdc: number;
+        rejectionCategory?: string;
+    }> = [];
+    const recordedBotTrades: ExecutedTrade[] = [];
+    let isBotRunning = false;
+    let availableBalance = 1.0;
+
+    const target: TargetTrader = {
+        id: "t-whale",
+        address: "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e",
+        alias: "RN1",
+        enabled: true,
+        weightMultiplier: 1,
+        stats: {
+            totalCopiedTrades: 0,
+            totalCopiedVolumeUsdc: 0,
+            realizedPnlUsdc: 0,
+            winRatePercent: 0,
+        },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+    };
+
+    const apiClient: IApiClientPort = {
+        getActiveTargets: () => Promise.resolve([target]),
+        getBotConfig: () =>
+            Promise.resolve({
+                ...DEFAULT_RISK_CONFIG,
+                sizingMode: "FIXED_USDC",
+                fixedTradeAmountUsdc: 18,
+                maxCapPerTradeUsdc: 50,
+                minCashReserveUsdc: 5,
+                isBotRunning,
+                isBotOnline: true,
+                dryRun: true,
+            }),
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: () => Promise.resolve([]),
+        recordTrade: (t: ExecutedTrade) => {
+            recordedBotTrades.push(t);
+            return Promise.resolve(t);
+        },
+        recordWhaleTrade: (wt) => {
+            recordedWhaleTrades.push({
+                detectedTradeId: wt.detectedTradeId,
+                botAction: wt.botAction,
+                intendedOrderUsdc: wt.intendedOrderUsdc,
+                rejectionCategory: wt.rejectionCategory,
+            });
+            return Promise.resolve(wt);
+        },
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+
+    const executor: IExecutorPort = {
+        getAvailableBalanceUsdc: () => Promise.resolve(availableBalance),
+        getCurrentBestPrice: () => Promise.resolve(0.5),
+        executeBuy: () => Promise.reject(new Error("Ne devrait pas exécuter")),
+        executeSell: () => Promise.reject(new Error("Ne devrait pas exécuter")),
+    };
+
+    const notifier: INotifierPort = {
+        sendBuyAlert: () => Promise.resolve(),
+        sendSellAlert: () => Promise.resolve(),
+        sendRejectionAlert: () => Promise.resolve(),
+        sendErrorAlert: () => Promise.resolve(),
+    };
+
+    const useCase = new ReplicateTradeUseCase(apiClient, executor, notifier);
+    const makeSignal = (id: string, side: "BUY" | "SELL" = "BUY"): DetectedTrade => ({
+        id,
+        targetAddress: target.address,
+        marketSlug: "btc-up",
+        marketQuestion: "BTC Up?",
+        conditionId: "0xcond_track",
+        assetAddress: "123456789012345678901234567890",
+        outcomeIndex: 0,
+        outcomeLabel: "Yes",
+        side,
+        price: 0.5,
+        sizeShares: 200,
+        sizeUsdc: 100,
+        detectedAt: Date.now(),
+        source: "POLYMARKET_API",
+    });
+
+    // 1. Bot en pause -> enregistré dans whale_trades en PAUSED avec mise théorique $18
+    await useCase.execute(makeSignal("w-paused"), target);
+    assertEquals(recordedWhaleTrades[0]?.botAction, "PAUSED");
+    assertEquals(recordedWhaleTrades[0]?.intendedOrderUsdc, 18);
+    assertEquals(recordedBotTrades.length, 0);
+
+    // 2. Bot actif mais SOLDE_INSUFFISANT répété sur le même marché ->
+    // 2 rejets dans whale_trades même si le 2ème est throttlé côté trades !
+    isBotRunning = true;
+    availableBalance = 1.0;
+    await useCase.execute(makeSignal("w-rej-1"), target);
+    await useCase.execute(makeSignal("w-rej-2"), target);
+    assertEquals(recordedWhaleTrades.length, 3);
+    assertEquals(recordedWhaleTrades[1]?.botAction, "REJECTED");
+    assertEquals(recordedWhaleTrades[1]?.rejectionCategory, "CAPITAL_BALANCE");
+    assertEquals(recordedWhaleTrades[1]?.intendedOrderUsdc, 18);
+    assertEquals(recordedWhaleTrades[2]?.detectedTradeId, "w-rej-2");
+    assertEquals(recordedWhaleTrades[2]?.botAction, "REJECTED");
+    assertEquals(recordedBotTrades.length, 1);
+
+    // 3. Vente baleine sans position ouverte -> enregistrée en SKIPPED_SELL
+    await useCase.execute(makeSignal("w-sell-1", "SELL"), target);
+    assertEquals(recordedWhaleTrades[3]?.botAction, "SKIPPED_SELL");
+});
