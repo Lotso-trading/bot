@@ -1,10 +1,11 @@
 import { assertEquals } from "jsr:@std/assert";
-import type {
-    DetectedTrade,
-    ExecutedTrade,
-    OpenPosition,
-    RiskConfig,
-    TargetTrader,
+import {
+    DEFAULT_RISK_CONFIG,
+    type DetectedTrade,
+    type ExecutedTrade,
+    type OpenPosition,
+    type RiskConfig,
+    type TargetTrader,
 } from "@lotso-trading/shared";
 import axios from "axios";
 import { CalculatePositionSizeUseCase } from "../src/application/use-cases/calculate-size.use-case.ts";
@@ -56,11 +57,16 @@ Deno.test("CalculatePositionSizeUseCase - calcule le pourcentage exact du solde"
     // Avec solde très bas (0.80 $ < 1.00 $ Polymarket min) -> rejet
     const size8 = sizer.calculate(0.8, 0.08, 50.0, 1.0, undefined, 2.0);
     assertEquals(size8, 0);
+
+    // Multiplicateur de baleine élevé : ne doit jamais dépasser le solde utilisable
+    const size9 = sizer.calculate(10.0, 0.15, 50.0, 10.0, undefined, 2.0);
+    assertEquals(size9, 10.0);
 });
 
 Deno.test("EvaluateTradeUseCase - valide le slippage et les bornes de cote", () => {
     const evaluator = new EvaluateTradeUseCase();
     const config: RiskConfig = {
+        ...DEFAULT_RISK_CONFIG,
         balancePercentPerTrade: 0.03,
         maxSlippagePercent: 2.0, // 2%
         maxCapPerTradeUsdc: 50.0,
@@ -207,6 +213,7 @@ Deno.test("ReplicateTradeUseCase - bloque strictement les achats si le portefeui
     const mockApiClient = {
         getActiveTargets: async () => [],
         getBotConfig: async () => ({
+            ...DEFAULT_RISK_CONFIG,
             balancePercentPerTrade: 0.03,
             maxSlippagePercent: 2.0,
             maxCapPerTradeUsdc: 50.0,
@@ -313,6 +320,7 @@ Deno.test("ReplicateTradeUseCase - calcule le capital effectif et le réinvestis
     );
 
     const baseConfig: RiskConfig = {
+        ...DEFAULT_RISK_CONFIG,
         balancePercentPerTrade: 0.03,
         maxSlippagePercent: 2.0,
         maxCapPerTradeUsdc: 50.0,
@@ -605,6 +613,7 @@ Deno.test("ApiWebSocketClientAdapter - déclenche onConnect à l'ouverture de la
 Deno.test("EvaluateTradeUseCase - rejette les parlays / combos sports 0x03...0000", () => {
     const evaluator = new EvaluateTradeUseCase();
     const config: RiskConfig = {
+        ...DEFAULT_RISK_CONFIG,
         balancePercentPerTrade: 0.03,
         maxSlippagePercent: 2.0,
         maxCapPerTradeUsdc: 50.0,
@@ -769,6 +778,7 @@ Deno.test("ReplicateTradeUseCase - passe token_id au contrôle slippage et throt
     const mockApiClient = {
         getActiveTargets: async () => [],
         getBotConfig: async () => ({
+            ...DEFAULT_RISK_CONFIG,
             balancePercentPerTrade: 0.03,
             maxSlippagePercent: 2.0,
             maxCapPerTradeUsdc: 50.0,
@@ -870,12 +880,332 @@ Deno.test("ReplicateTradeUseCase - passe token_id au contrôle slippage et throt
     assertEquals(recordedRejections, 2);
 });
 
+Deno.test("ReplicateTradeUseCase - plafonne maxAllocatedCapitalUsdc au capital initial en Dry-Run et protège le coffre cash", async () => {
+    // Scénario réel semi-prod : initial 150$, plafond saisi 250$, gains réalisés +928.33$,
+    // positions ouvertes 643.86$, cash portefeuille 434.47$, 50% protégé (464.165$).
+    let recordedRejectionReason = "";
+    const mockApiClient = {
+        getBotConfig: async (): Promise<RiskConfig> => ({
+            ...DEFAULT_RISK_CONFIG,
+            balancePercentPerTrade: 0.1,
+            maxSlippagePercent: 3.0,
+            maxCapPerTradeUsdc: 50.0,
+            maxExposurePerMarketUsdc: 150.0,
+            maxExposurePerTargetUsdc: 300.0,
+            minCashReserveUsdc: 5.0,
+            minTradeSizeUsdc: 2.0,
+            minPrice: 0.05,
+            maxPrice: 0.9,
+            copySellOrders: true,
+            dryRun: true,
+            simulatedBalanceUsdc: 150.0,
+            maxAllocatedCapitalUsdc: 250.0,
+            profitReinvestmentPercent: 50.0,
+            isBotRunning: true,
+            isBotOnline: true,
+        }),
+        getMetrics: async () => ({
+            initialCapitalUsdc: 150.0,
+            realizedPnlUsdc: 928.33,
+            peakRealizedPnlUsdc: 928.33,
+            availableCashUsdc: 434.47,
+        }),
+        getAllOpenPositions: async (): Promise<OpenPosition[]> => [
+            {
+                id: "open-semiprod",
+                conditionId: "0xexisting",
+                assetAddress: "0x1111111111111111111111111111111111111111",
+                marketSlug: "m",
+                marketQuestion: "Existing?",
+                outcomeLabel: "Yes",
+                status: "OPEN",
+                totalShares: 1200,
+                avgEntryPrice: 0.5,
+                totalInvestedUsdc: 643.86,
+                currentMarketPrice: 0.5,
+                currentMarketValueUsdc: 643.86,
+                unrealizedPnlUsdc: 0,
+                unrealizedPnlPercent: 0,
+                targetAddress: "0x9999999999999999999999999999999999999999",
+                openedAt: Date.now(),
+                updatedAt: Date.now(),
+            } as OpenPosition,
+        ],
+        recordTrade: async (t: ExecutedTrade) => {
+            if (t.status === "REJECTED") {
+                recordedRejectionReason = t.rejectionReason ?? "";
+            }
+            return t;
+        },
+    };
+
+    const mockExecutor = {
+        getAvailableBalanceUsdc: async () => 434.47,
+        getCurrentBestPrice: async () => 0.5,
+        executeBuy: async () => {
+            throw new Error("Ne doit pas acheter dans le coffre protégé");
+        },
+        executeSell: async () => {
+            throw new Error("Ne doit pas vendre");
+        },
+    };
+
+    const mockNotifier = {
+        sendBuyAlert: async () => {},
+        sendSellAlert: async () => {},
+        sendRejectionAlert: async () => {},
+        sendErrorAlert: async () => {},
+    };
+
+    const useCase = new ReplicateTradeUseCase(
+        mockApiClient as unknown as IApiClientPort,
+        mockExecutor as unknown as IExecutorPort,
+        mockNotifier as unknown as INotifierPort
+    );
+
+    const cfg = await mockApiClient.getBotConfig();
+    const openPositions = await mockApiClient.getAllOpenPositions();
+    const calc = await useCase.calculateEffectiveBalance(434.47, cfg, openPositions);
+    // Base plafonnée à 150$ : 150 + 928.33 - 464.165 = 614.165$ (< 643.86$ ouverts) -> 0$ utilisable
+    assertEquals(Math.round(calc.maxBotBudget * 100) / 100, 614.17);
+    assertEquals(calc.effectiveBalance, 0);
+    assertEquals(calc.botRemainingCash, 0);
+    assertEquals(calc.isAllocatedLimitHit, true);
+
+    // En mode Live, le plancher walletSpendableCash (rawWalletBalance - sanctuarized) bloque aussi
+    const liveCalc = await useCase.calculateEffectiveBalance(
+        434.47,
+        { ...cfg, dryRun: false },
+        openPositions
+    );
+    assertEquals(liveCalc.effectiveBalance, 0);
+    assertEquals(liveCalc.isAllocatedLimitHit, true);
+
+    // L'exécution d'un nouvel achat est strictement rejetée
+    const buyResult = await useCase.execute(
+        {
+            id: "dt-semiprod-1",
+            targetAddress: "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e",
+            marketSlug: "new-market",
+            marketQuestion: "New market?",
+            conditionId: "0xnewcond",
+            assetAddress: "123456789012345678901234567890",
+            outcomeIndex: 0,
+            outcomeLabel: "Yes",
+            side: "BUY",
+            price: 0.5,
+            sizeShares: 20,
+            sizeUsdc: 10,
+            detectedAt: Date.now(),
+            source: "POLYMARKET_API",
+        },
+        {
+            id: "t-semi",
+            address: "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e",
+            alias: "Whale",
+            weightMultiplier: 1,
+            enabled: true,
+            stats: {
+                totalCopiedTrades: 0,
+                totalCopiedVolumeUsdc: 0,
+                realizedPnlUsdc: 0,
+                winRatePercent: 0,
+            },
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+        }
+    );
+    assertEquals(buyResult, null);
+    assertEquals(recordedRejectionReason.includes("SOLDE_INSUFFISANT"), true);
+    assertEquals(recordedRejectionReason.includes("Protégé: 464.17 USDC"), true);
+});
+
+Deno.test("ReplicateTradeUseCase - sérialise les achats concurrents pour éviter de dépasser le budget protégé", async () => {
+    let openPositions: OpenPosition[] = [];
+    let walletCash = 110.0; // Base 100$ + realized 200$ - open 190$ = 110$ (dont 100$ protégés -> 10$ utilisables)
+    const filledTrades: ExecutedTrade[] = [];
+    const rejectedTrades: ExecutedTrade[] = [];
+
+    const mockApiClient = {
+        getBotConfig: async (): Promise<RiskConfig> => ({
+            ...DEFAULT_RISK_CONFIG,
+            balancePercentPerTrade: 0.5,
+            maxSlippagePercent: 3.0,
+            maxCapPerTradeUsdc: 50.0,
+            maxExposurePerMarketUsdc: 150.0,
+            maxExposurePerTargetUsdc: 300.0,
+            minCashReserveUsdc: 5.0,
+            minTradeSizeUsdc: 2.0,
+            minPrice: 0.05,
+            maxPrice: 0.9,
+            copySellOrders: true,
+            dryRun: true,
+            simulatedBalanceUsdc: 100.0,
+            maxAllocatedCapitalUsdc: 0,
+            profitReinvestmentPercent: 50.0,
+            isBotRunning: true,
+            isBotOnline: true,
+        }),
+        getMetrics: async () => ({
+            initialCapitalUsdc: 100.0,
+            realizedPnlUsdc: 200.0,
+            peakRealizedPnlUsdc: 200.0,
+            availableCashUsdc: walletCash,
+        }),
+        getAllOpenPositions: async () => openPositions,
+        recordTrade: async (t: ExecutedTrade) => {
+            if (t.status === "FILLED") {
+                filledTrades.push(t);
+                walletCash -= t.costUsdc;
+                openPositions = [
+                    ...openPositions,
+                    {
+                        id: t.id,
+                        conditionId: t.conditionId,
+                        assetAddress: t.assetAddress ?? "1",
+                        marketSlug: "m",
+                        marketQuestion: "Q?",
+                        outcomeLabel: "Yes",
+                        status: "OPEN",
+                        totalShares: t.shares,
+                        avgEntryPrice: t.executedPrice,
+                        totalInvestedUsdc: t.costUsdc,
+                        currentMarketPrice: t.executedPrice,
+                        currentMarketValueUsdc: t.costUsdc,
+                        unrealizedPnlUsdc: 0,
+                        unrealizedPnlPercent: 0,
+                        targetAddress: t.targetAddress,
+                        openedAt: t.executedAt,
+                        updatedAt: t.executedAt,
+                    } as OpenPosition,
+                ];
+            } else {
+                rejectedTrades.push(t);
+            }
+            return t;
+        },
+    };
+
+    // Position initiale de 190$ sur un budget max de 200$ (100 + 200 - 100) -> 10$ utilisables
+    openPositions = [
+        {
+            id: "p-init",
+            conditionId: "0xinit",
+            assetAddress: "1",
+            marketSlug: "m",
+            marketQuestion: "Init?",
+            outcomeLabel: "Yes",
+            status: "OPEN",
+            totalShares: 380,
+            avgEntryPrice: 0.5,
+            totalInvestedUsdc: 190.0,
+            currentMarketPrice: 0.5,
+            currentMarketValueUsdc: 190.0,
+            unrealizedPnlUsdc: 0,
+            unrealizedPnlPercent: 0,
+            targetAddress: "0x9999999999999999999999999999999999999999",
+            openedAt: Date.now(),
+            updatedAt: Date.now(),
+        } as OpenPosition,
+    ];
+
+    const mockExecutor = {
+        getAvailableBalanceUsdc: async () => {
+            await new Promise((r) => setTimeout(r, 15));
+            return walletCash;
+        },
+        getCurrentBestPrice: async () => 0.5,
+        executeBuy: async (trade: DetectedTrade, sizeUsdc: number): Promise<ExecutedTrade> => {
+            await new Promise((r) => setTimeout(r, 15));
+            return {
+                id: `buy_${trade.id}`,
+                detectedTradeId: trade.id,
+                targetAddress: trade.targetAddress,
+                conditionId: trade.conditionId,
+                assetAddress: trade.assetAddress,
+                marketQuestion: trade.marketQuestion,
+                outcomeLabel: trade.outcomeLabel,
+                side: "BUY",
+                targetPrice: trade.price,
+                executedPrice: 0.5,
+                slippagePercent: 0,
+                shares: sizeUsdc / 0.5,
+                costUsdc: sizeUsdc,
+                status: "FILLED",
+                isDryRun: true,
+                executedAt: Date.now(),
+            };
+        },
+        executeSell: async () => {
+            throw new Error("Non appelé");
+        },
+    };
+
+    const mockNotifier = {
+        sendBuyAlert: async () => {},
+        sendSellAlert: async () => {},
+        sendRejectionAlert: async () => {},
+        sendErrorAlert: async () => {},
+    };
+
+    const useCase = new ReplicateTradeUseCase(
+        mockApiClient as unknown as IApiClientPort,
+        mockExecutor as unknown as IExecutorPort,
+        mockNotifier as unknown as INotifierPort
+    );
+
+    const target: TargetTrader = {
+        id: "t-conc",
+        address: "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e",
+        alias: "Whale",
+        weightMultiplier: 1,
+        enabled: true,
+        stats: {
+            totalCopiedTrades: 0,
+            totalCopiedVolumeUsdc: 0,
+            realizedPnlUsdc: 0,
+            winRatePercent: 0,
+        },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+    };
+
+    const makeTrade = (id: string, cond: string): DetectedTrade => ({
+        id,
+        targetAddress: target.address,
+        marketSlug: "m",
+        marketQuestion: "Q?",
+        conditionId: cond,
+        assetAddress: "123456789012345678901234567890",
+        outcomeIndex: 0,
+        outcomeLabel: "Yes",
+        side: "BUY",
+        price: 0.5,
+        sizeShares: 20,
+        sizeUsdc: 10,
+        detectedAt: Date.now(),
+        source: "POLYMARKET_API",
+    });
+
+    // Deux achats lancés exactement en même temps : 10$ utilisables -> 1er prend 5$, reste 5$ (<= réserve 5$) -> 2e rejeté
+    const [r1, r2] = await Promise.all([
+        useCase.execute(makeTrade("dt-c1", "0xcond1"), target),
+        useCase.execute(makeTrade("dt-c2", "0xcond2"), target),
+    ]);
+
+    assertEquals(r1 !== null, true);
+    assertEquals(r2, null);
+    assertEquals(filledTrades.length, 1);
+    assertEquals(rejectedTrades.length, 1);
+    assertEquals(walletCash >= 100.0, true); // Jamais sous les 100$ protégés !
+});
+
 Deno.test("ReplicateTradeUseCase - High-Water Mark empêche une défaite (RESOLVED_LOSS) de débloquer du CASH protégé", async () => {
     let currentMetrics = {
         realizedPnlUsdc: 200.0,
         peakRealizedPnlUsdc: 200.0,
-        availableCashUsdc: 150.0,
-        initialCapitalUsdc: 150.0,
+        availableCashUsdc: 104.0,
+        initialCapitalUsdc: 250.0,
     };
 
     const mockApiClient = {
@@ -910,6 +1240,7 @@ Deno.test("ReplicateTradeUseCase - High-Water Mark empêche une défaite (RESOLV
         }) as OpenPosition;
 
     const config50: RiskConfig = {
+        ...DEFAULT_RISK_CONFIG,
         balancePercentPerTrade: 0.1,
         maxSlippagePercent: 3.0,
         maxCapPerTradeUsdc: 50.0,
@@ -920,7 +1251,7 @@ Deno.test("ReplicateTradeUseCase - High-Water Mark empêche une défaite (RESOLV
         maxPrice: 0.9,
         copySellOrders: true,
         dryRun: true,
-        simulatedBalanceUsdc: 150.0,
+        simulatedBalanceUsdc: 250.0,
         maxAllocatedCapitalUsdc: 250.0,
         profitReinvestmentPercent: 50.0,
         isBotRunning: true,
@@ -928,8 +1259,8 @@ Deno.test("ReplicateTradeUseCase - High-Water Mark empêche une défaite (RESOLV
     };
 
     // État avant perte : base 250 + realized 200 - sanctuarisé (200 * 50% = 100) = budget 350.
-    // Positions ouvertes : 346$ -> reste 4$ (<= réserve 5$, bot bloqué).
-    const beforeLoss50 = await useCase.calculateEffectiveBalance(150.0, config50, [
+    // Positions ouvertes : 346$ -> cash portefeuille 104$ (100$ protégés + 4$ utilisables <= réserve 5$, bot bloqué).
+    const beforeLoss50 = await useCase.calculateEffectiveBalance(104.0, config50, [
         makePos("p1", 326.0),
         makePos("p2", 20.0),
     ]);
@@ -941,10 +1272,10 @@ Deno.test("ReplicateTradeUseCase - High-Water Mark empêche une défaite (RESOLV
     currentMetrics = {
         realizedPnlUsdc: 180.0,
         peakRealizedPnlUsdc: 200.0,
-        availableCashUsdc: 150.0,
-        initialCapitalUsdc: 150.0,
+        availableCashUsdc: 104.0,
+        initialCapitalUsdc: 250.0,
     };
-    const afterLoss50 = await useCase.calculateEffectiveBalance(150.0, config50, [
+    const afterLoss50 = await useCase.calculateEffectiveBalance(104.0, config50, [
         makePos("p1", 326.0),
     ]);
     // Budget baisse exactement de 20$ (350 -> 330), donc botRemainingCash reste strictement à 4$ (delta = 0$) !
@@ -957,7 +1288,7 @@ Deno.test("ReplicateTradeUseCase - High-Water Mark empêche une défaite (RESOLV
         realizedPnlUsdc: 200.0,
         peakRealizedPnlUsdc: 200.0,
         availableCashUsdc: 200.0,
-        initialCapitalUsdc: 150.0,
+        initialCapitalUsdc: 250.0,
     };
     const beforeLoss0 = await useCase.calculateEffectiveBalance(200.0, config0, [
         makePos("p1", 230.0),
@@ -970,7 +1301,7 @@ Deno.test("ReplicateTradeUseCase - High-Water Mark empêche une défaite (RESOLV
         realizedPnlUsdc: 180.0,
         peakRealizedPnlUsdc: 200.0,
         availableCashUsdc: 200.0,
-        initialCapitalUsdc: 150.0,
+        initialCapitalUsdc: 250.0,
     };
     const afterLoss0 = await useCase.calculateEffectiveBalance(200.0, config0, [
         makePos("p1", 230.0),
@@ -978,4 +1309,269 @@ Deno.test("ReplicateTradeUseCase - High-Water Mark empêche une défaite (RESOLV
     // Aucune ponction du coffre protégé : budget 250 + 180 - 200 = 230 -> reste toujours 0$ !
     assertEquals(afterLoss0.maxBotBudget, 230.0);
     assertEquals(afterLoss0.botRemainingCash, 0.0);
+});
+
+Deno.test("HandleExitUseCase - applique FULL_EXIT, FIXED_PERCENT et PROPORTIONAL sans ratio figé", () => {
+    const exitHandler = new HandleExitUseCase();
+    const pos: OpenPosition = {
+        id: "pos-exit",
+        conditionId: "0xcond_exit",
+        assetAddress: "123456789012345678901234567890",
+        marketSlug: "m",
+        marketQuestion: "Exit test?",
+        outcomeLabel: "Yes",
+        status: "OPEN",
+        totalShares: 100,
+        avgEntryPrice: 0.5,
+        totalInvestedUsdc: 50,
+        currentMarketPrice: 0.6,
+        currentMarketValueUsdc: 60,
+        unrealizedPnlUsdc: 10,
+        unrealizedPnlPercent: 20,
+        targetAddress: "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e",
+        openedAt: Date.now() - 5000,
+        updatedAt: Date.now(),
+    };
+    const whaleSell: DetectedTrade = {
+        id: "ws-1",
+        targetAddress: pos.targetAddress,
+        marketSlug: "m",
+        marketQuestion: "Exit test?",
+        conditionId: pos.conditionId,
+        assetAddress: pos.assetAddress,
+        outcomeIndex: 0,
+        outcomeLabel: "Yes",
+        side: "SELL",
+        price: 0.6,
+        sizeShares: 25,
+        sizeUsdc: 15,
+        detectedAt: Date.now(),
+        source: "POLYMARKET_API",
+    };
+
+    const full = exitHandler.decide(whaleSell, pos, {
+        sellExitStrategy: "FULL_EXIT",
+        sellExitPercent: 50,
+    });
+    assertEquals(full.shouldExit, true);
+    if (full.shouldExit) {
+        assertEquals(full.sharesToSell, 100);
+        assertEquals(full.isFullExit, true);
+    }
+
+    const fixed = exitHandler.decide(whaleSell, pos, {
+        sellExitStrategy: "FIXED_PERCENT",
+        sellExitPercent: 50,
+    });
+    assertEquals(fixed.shouldExit, true);
+    if (fixed.shouldExit) {
+        assertEquals(fixed.sharesToSell, 50);
+        assertEquals(fixed.isFullExit, false);
+    }
+
+    const prop = exitHandler.decide(whaleSell, pos, {
+        sellExitStrategy: "PROPORTIONAL",
+        sellExitPercent: 100,
+    });
+    assertEquals(prop.shouldExit, true);
+    if (prop.shouldExit) {
+        assertEquals(prop.sharesToSell, 25); // 25 / 100 = 25% (plus 66.7%)
+        assertEquals(prop.isFullExit, false);
+    }
+});
+
+Deno.test("EvaluateTradeUseCase - respecte les cotes par baleine et rejectWhenOrderbookUnavailable", () => {
+    const evaluator = new EvaluateTradeUseCase();
+    const trade: DetectedTrade = {
+        id: "dt-eval-custom",
+        targetAddress: "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e",
+        marketSlug: "m",
+        marketQuestion: "Q?",
+        conditionId: "0xef4a879c31da19e9ec9959c0de93e5bb65c679d6c55e6e958121af0710125739",
+        assetAddress: "123456789012345678901234567890",
+        outcomeIndex: 0,
+        outcomeLabel: "Yes",
+        side: "BUY",
+        price: 0.7,
+        sizeShares: 20,
+        sizeUsdc: 14,
+        detectedAt: Date.now(),
+        source: "POLYMARKET_API",
+    };
+
+    // Global 0.05..0.90 accepte 0.70, mais la cible impose maxPrice 0.60 -> rejeté
+    const targetOverride = {
+        minPrice: 0.1,
+        maxPrice: 0.6,
+    };
+    const resTarget = evaluator.evaluate(trade, 0.7, DEFAULT_RISK_CONFIG, targetOverride);
+    assertEquals(resTarget.isValid, false);
+
+    // Carnet indisponible en mode strict -> rejeté
+    const resStrict = evaluator.evaluate(trade, null, {
+        ...DEFAULT_RISK_CONFIG,
+        rejectWhenOrderbookUnavailable: true,
+    });
+    assertEquals(resStrict.isValid, false);
+    if (!resStrict.isValid) {
+        assertEquals(resStrict.reason.includes("PRIX_CARNET_INDISPONIBLE"), true);
+    }
+});
+
+Deno.test("ReplicateTradeUseCase - applique les nouveaux garde-fous (perte/jour, max positions, DCA, min baleine, ventes par cible)", async () => {
+    const rejections: string[] = [];
+    const filled: ExecutedTrade[] = [];
+    let currentConfig: RiskConfig = {
+        ...DEFAULT_RISK_CONFIG,
+        sizingMode: "FIXED_USDC",
+        fixedTradeAmountUsdc: 12,
+        maxCapPerTradeUsdc: 50,
+        minWhaleTradeUsdc: 20,
+        maxOpenPositions: 1,
+        maxDailyLossUsdc: 30,
+        allowMarketAccumulation: false,
+        buyCooldownSeconds: 0,
+    };
+    let currentDailyPnl = 0;
+    let openPositions: OpenPosition[] = [];
+
+    const mockApiClient = {
+        getBotConfig: async () => currentConfig,
+        getMetrics: async () => ({
+            initialCapitalUsdc: 500,
+            realizedPnlUsdc: currentDailyPnl,
+            dailyRealizedPnlUsdc: currentDailyPnl,
+            peakRealizedPnlUsdc: 0,
+            availableCashUsdc: 500,
+        }),
+        getAllOpenPositions: async () => openPositions,
+        getOpenPosition: async () => openPositions[0] ?? null,
+        recordTrade: async (t: ExecutedTrade) => {
+            if (t.status === "REJECTED") rejections.push(t.rejectionReason ?? "");
+            if (t.status === "FILLED") filled.push(t);
+            return t;
+        },
+    };
+    const mockExecutor = {
+        getAvailableBalanceUsdc: async () => 500,
+        getCurrentBestPrice: async () => 0.5,
+        executeBuy: async (trade: DetectedTrade, sizeUsdc: number): Promise<ExecutedTrade> => ({
+            id: `buy_${trade.id}`,
+            detectedTradeId: trade.id,
+            targetAddress: trade.targetAddress,
+            conditionId: trade.conditionId,
+            assetAddress: trade.assetAddress,
+            marketQuestion: trade.marketQuestion,
+            outcomeLabel: trade.outcomeLabel,
+            side: "BUY",
+            targetPrice: trade.price,
+            executedPrice: 0.5,
+            slippagePercent: 0,
+            shares: sizeUsdc / 0.5,
+            costUsdc: sizeUsdc,
+            status: "FILLED",
+            isDryRun: true,
+            executedAt: Date.now(),
+        }),
+        executeSell: async () => {
+            throw new Error("Ne devrait pas vendre quand copySellOrders=false sur la cible");
+        },
+    };
+    const mockNotifier = {
+        sendBuyAlert: async () => {},
+        sendSellAlert: async () => {},
+        sendRejectionAlert: async () => {},
+        sendErrorAlert: async () => {},
+    };
+
+    const useCase = new ReplicateTradeUseCase(
+        mockApiClient as unknown as IApiClientPort,
+        mockExecutor as unknown as IExecutorPort,
+        mockNotifier as unknown as INotifierPort
+    );
+
+    const target: TargetTrader = {
+        id: "t-adv",
+        address: "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e",
+        alias: "WhalePro",
+        weightMultiplier: 1,
+        enabled: true,
+        copySellOrders: false, // Surcharge : ignore les ventes de cette baleine
+        stats: {
+            totalCopiedTrades: 0,
+            totalCopiedVolumeUsdc: 0,
+            realizedPnlUsdc: 0,
+            winRatePercent: 0,
+        },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+    };
+
+    const makeBuy = (id: string, cond: string, sizeUsdc: number): DetectedTrade => ({
+        id,
+        targetAddress: target.address,
+        marketSlug: "m",
+        marketQuestion: "Q?",
+        conditionId: cond,
+        assetAddress: "123456789012345678901234567890",
+        outcomeIndex: 0,
+        outcomeLabel: "Yes",
+        side: "BUY",
+        price: 0.5,
+        sizeShares: sizeUsdc / 0.5,
+        sizeUsdc,
+        detectedAt: Date.now(),
+        source: "POLYMARKET_API",
+    });
+
+    // 1. Mise baleine trop petite ($10 < $20)
+    await useCase.execute(makeBuy("b1", "0xcondA", 10), target);
+    assertEquals(rejections.at(-1)?.includes("TRADE_BALEINE_TROP_PETIT"), true);
+
+    // 2. Mise valide ($50) -> achat exécuté au montant fixe $12
+    const bought = await useCase.execute(makeBuy("b2", "0xcondA", 50), target);
+    assertEquals(bought?.costUsdc, 12);
+
+    // Position ouverte ajoutée -> test DCA désactivé sur le même marché
+    openPositions = [
+        {
+            id: "posA",
+            conditionId: "0xcondA",
+            assetAddress: "123456789012345678901234567890",
+            marketSlug: "m",
+            marketQuestion: "Q?",
+            outcomeLabel: "Yes",
+            status: "OPEN",
+            totalShares: 24,
+            avgEntryPrice: 0.5,
+            totalInvestedUsdc: 12,
+            currentMarketPrice: 0.5,
+            currentMarketValueUsdc: 12,
+            unrealizedPnlUsdc: 0,
+            unrealizedPnlPercent: 0,
+            targetAddress: target.address,
+            openedAt: Date.now(),
+            updatedAt: Date.now(),
+        },
+    ];
+    await useCase.execute(makeBuy("b3", "0xcondA", 50), target);
+    assertEquals(rejections.at(-1)?.includes("ACCUMULATION_MARCHE_DESACTIVEE"), true);
+
+    // 3. Max positions ouvertes (1/1) bloque un autre marché
+    await useCase.execute(makeBuy("b4", "0xcondB", 50), target);
+    assertEquals(rejections.at(-1)?.includes("MAX_POSITIONS_OUVERTES_ATTEINT"), true);
+
+    // 4. Perte max journalière (-35 <= -30)
+    openPositions = [];
+    currentDailyPnl = -35;
+    await useCase.execute(makeBuy("b5", "0xcondC", 50), target);
+    assertEquals(rejections.at(-1)?.includes("PERTE_MAX_JOURNALIERE_ATTEINTE"), true);
+
+    // 5. Vente ignorée car target.copySellOrders === false même si global true
+    currentConfig = { ...currentConfig, copySellOrders: true };
+    const sellIgnored = await useCase.execute(
+        { ...makeBuy("s1", "0xcondA", 50), side: "SELL" },
+        target
+    );
+    assertEquals(sellIgnored, null);
 });

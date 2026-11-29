@@ -49,7 +49,7 @@ export class BotRunner {
 
         const botVersion = readBotVersion();
         const apiClient = new ApiBackendClientAdapter(this.config.apiInternalUrl);
-        await apiClient.sendHeartbeat(botVersion);
+        await apiClient.sendHeartbeat(botVersion, this.config.dryRun);
         const notifier = new DiscordWebhookAdapter({
             buyWebhookUrl: this.config.discordBuyWebhookUrl,
             sellWebhookUrl: this.config.discordSellWebhookUrl,
@@ -58,11 +58,15 @@ export class BotRunner {
         });
 
         // Connexion WebSocket persistante à l'API pour les événements temps réel & présence
-        this.wsClient = new ApiWebSocketClientAdapter(this.config.apiWsUrl, botVersion);
+        this.wsClient = new ApiWebSocketClientAdapter(
+            this.config.apiWsUrl,
+            botVersion,
+            this.config.dryRun
+        );
 
         // Resynchronisation des cibles + heartbeat à chaque connexion/reconnexion WebSocket
         this.wsClient.onConnect(async () => {
-            await apiClient.sendHeartbeat(botVersion);
+            await apiClient.sendHeartbeat(botVersion, this.config.dryRun);
             await this.syncTargets(apiClient);
         });
 
@@ -112,6 +116,13 @@ export class BotRunner {
                 data.closeReason === "RESOLVED_WIN" ||
                 (data.closeReason === "RESOLVED_CANCELLED" && (data.settledPayoutUsdc ?? 0) > 0);
             if (isRedeemable) {
+                const cfg = await apiClient.getBotConfig();
+                if (!cfg.autoRedeemEnabled) {
+                    console.log(
+                        `[BotRunner] Auto-Redeem désactivé dans la configuration, réclamation ignorée pour ${data.conditionId.slice(0, 16)}...`
+                    );
+                    return;
+                }
                 console.log(
                     `\n[BotRunner] Notification temps réel : Marché clôturé (${data.closeReason}) pour conditionId=${data.conditionId.slice(0, 16)}...`
                 );
@@ -128,7 +139,10 @@ export class BotRunner {
                     await this.syncTargets(apiClient);
                 }
                 await settlePositionsUseCase.execute();
-                await autoRedeemUseCase.redeemAllPending();
+                const cfg = await apiClient.getBotConfig();
+                if (cfg.autoRedeemEnabled) {
+                    await autoRedeemUseCase.redeemAllPending();
+                }
             } catch (err: unknown) {
                 console.warn("[BotRunner] Erreur lors de la réconciliation Auto-Redeem:", err);
             }

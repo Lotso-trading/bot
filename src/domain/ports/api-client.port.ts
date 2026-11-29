@@ -13,6 +13,7 @@ export interface IApiClientPort {
     getAllOpenPositions(): Promise<OpenPosition[]>;
     getMetrics?(): Promise<{
         realizedPnlUsdc: number;
+        dailyRealizedPnlUsdc?: number;
         peakRealizedPnlUsdc?: number;
         availableCashUsdc?: number;
         initialCapitalUsdc?: number;
@@ -25,6 +26,6 @@ export interface IApiClientPort {
         txHash: string
     ): Promise<OpenPosition | null | undefined>;
     closePosition?(conditionId: string, payload: ClosePositionInput): Promise<OpenPosition | null>;
-    sendHeartbeat(version?: string): Promise<void>;
+    sendHeartbeat(version?: string, dryRun?: boolean): Promise<void>;
     sendShutdown(): Promise<void>;
 }

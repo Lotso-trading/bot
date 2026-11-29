@@ -1,25 +1,37 @@
-import type {
-    DetectedTrade,
-    ExecutedTrade,
-    OpenPosition,
-    RiskConfig,
-    TargetTrader,
+import {
+    computeBotBudgetBreakdown,
+    type DetectedTrade,
+    type ExecutedTrade,
+    type OpenPosition,
+    type RiskConfig,
+    resolveEffectiveTargetRules,
+    simulateOrderDecision,
+    type TargetTrader,
 } from "@lotso-trading/shared";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
 import type { IExecutorPort } from "../../domain/ports/executor.port.ts";
 import type { INotifierPort } from "../../domain/ports/notifier.port.ts";
-import { CalculatePositionSizeUseCase } from "./calculate-size.use-case.ts";
 import { EvaluateTradeUseCase } from "./evaluate-trade.use-case.ts";
 import { HandleExitUseCase } from "./handle-exit.use-case.ts";
 
+interface MetricsSnapshot {
+    realizedPnlUsdc: number;
+    dailyRealizedPnlUsdc?: number;
+    peakRealizedPnlUsdc?: number;
+    availableCashUsdc?: number;
+    initialCapitalUsdc?: number;
+    totalSettledPayoutUsdc?: number;
+}
+
 export class ReplicateTradeUseCase {
-    private readonly calculateSize = new CalculatePositionSizeUseCase();
     private readonly evaluateTrade = new EvaluateTradeUseCase();
     private readonly handleExit = new HandleExitUseCase();
     private readonly lastBuyTimestampByCondition: Map<string, number> = new Map();
     private readonly lastRejectionPersistedAt: Map<string, number> = new Map();
     private readonly rejectionThrottleMs = 5 * 60 * 1000;
     private readonly throttledRejectionPrefixes = ["SOLDE_INSUFFISANT", "COOLDOWN_ANTI_RAFALE"];
+    // ponytail: in-process promise chain lock for BUY; sufficient for single-process bot
+    private buyQueue: Promise<unknown> = Promise.resolve();
 
     constructor(
         private readonly apiClient: IApiClientPort,
@@ -27,125 +39,36 @@ export class ReplicateTradeUseCase {
         private readonly notifier: INotifierPort
     ) {}
 
+    private serializeBuy<T>(task: () => Promise<T>): Promise<T> {
+        const run = this.buyQueue.then(task, task);
+        this.buyQueue = run.catch(() => {});
+        return run;
+    }
+
     async execute(trade: DetectedTrade, target: TargetTrader): Promise<ExecutedTrade | null> {
+        // --- BRANCHE ACHAT (BUY) ---
+        if (trade.side === "BUY") {
+            return await this.serializeBuy(() => this.executeBuyOrder(trade, target));
+        }
+
         const config = await this.apiClient.getBotConfig();
         if (!config.isBotRunning) {
             console.log(`[ReplicateTrade] Bot en pause, trade ignoré pour ${target.alias}`);
             return null;
         }
 
-        // --- BRANCHE ACHAT (BUY) ---
-        if (trade.side === "BUY") {
-            const allPositions = await this.apiClient.getAllOpenPositions();
-            const rawWalletBalance = await this.executor.getAvailableBalanceUsdc();
-            const minReserve = config.minCashReserveUsdc ?? 5.0;
-
-            // 1. RÈGLE STRICTE : Portefeuille vide ou Capital alloué au bot atteint
-            const { effectiveBalance, isAllocatedLimitHit, maxBotBudget, botRemainingCash } =
-                await this.calculateEffectiveBalance(rawWalletBalance, config, allPositions);
-
-            if (effectiveBalance <= minReserve) {
-                const isSanctuarizedBudgetHit =
-                    isAllocatedLimitHit && botRemainingCash < minReserve;
-                const reason = isSanctuarizedBudgetHit
-                    ? `SOLDE_INSUFFISANT : Capital alloué au bot atteint (Budget restant: ${botRemainingCash.toFixed(2)} USDC <= Réserve: ${minReserve.toFixed(2)} USDC, Plafond max: ${maxBotBudget.toFixed(2)} USDC)`
-                    : `SOLDE_INSUFFISANT : Portefeuille vide (Cash disponible: ${effectiveBalance.toFixed(2)} USDC <= Réserve min: ${minReserve.toFixed(2)} USDC)`;
-                await this.handleRejection(trade, target, reason, config.dryRun);
-                return null;
-            }
-
-            // 2. RÈGLE COOLDOWN ANTI-RAFALE : Éviter le spam de micro-ordres consécutifs sur le même marché
-            const lastBuyTime = this.lastBuyTimestampByCondition.get(trade.conditionId) ?? 0;
-            const cooldownMs = 60_000; // 60 secondes de pause entre deux réplications du même marché
-            if (Date.now() - lastBuyTime < cooldownMs) {
-                const reason = `COOLDOWN_ANTI_RAFALE (Achat déjà répliqué sur ce marché il y a moins de 60s)`;
-                await this.handleRejection(trade, target, reason, config.dryRun);
-                return null;
-            }
-
-            // 3. RÈGLE PLAFOND D'EXPOSITION PAR MARCHÉ ET PAR BALEINE
-            const existingMarketPosition = allPositions.find(
-                (p) => p.conditionId === trade.conditionId
-            );
-            const currentMarketExposure = existingMarketPosition?.totalInvestedUsdc ?? 0;
-            const maxMarketExposure = config.maxExposurePerMarketUsdc ?? 150.0;
-
-            if (currentMarketExposure >= maxMarketExposure) {
-                const reason = `EXPOSITION_MAX_MARCHE_ATTEINTE (Déjà investi: ${currentMarketExposure.toFixed(2)} USDC >= Plafond: ${maxMarketExposure.toFixed(2)} USDC)`;
-                await this.handleRejection(trade, target, reason, config.dryRun);
-                return null;
-            }
-
-            const whalePositions = allPositions.filter(
-                (p) => p.targetAddress.toLowerCase() === target.address.toLowerCase()
-            );
-            const currentWhaleExposure = whalePositions.reduce(
-                (sum, p) => sum + (p.totalInvestedUsdc || 0),
-                0
-            );
-            const maxWhaleExposure = config.maxExposurePerTargetUsdc ?? 300.0;
-
-            if (currentWhaleExposure >= maxWhaleExposure) {
-                const reason = `EXPOSITION_MAX_BALEINE_ATTEINTE (Déjà alloué à ${target.alias}: ${currentWhaleExposure.toFixed(2)} USDC >= Plafond: ${maxWhaleExposure.toFixed(2)} USDC)`;
-                await this.handleRejection(trade, target, reason, config.dryRun);
-                return null;
-            }
-
-            // 4. Calcul du dimensionnement avec respect des plafonds et du capital alloué
-            let allocatedSizeUsdc = this.calculateSize.calculate(
-                effectiveBalance,
-                config.balancePercentPerTrade,
-                config.maxCapPerTradeUsdc,
-                target.weightMultiplier,
-                target.maxUsdcPerTrade,
-                config.minTradeSizeUsdc ?? 2.0
-            );
-
-            // Ajustement au plafond marché restant
-            const remainingMarketCapacity = maxMarketExposure - currentMarketExposure;
-            allocatedSizeUsdc = Math.min(allocatedSizeUsdc, remainingMarketCapacity);
-
-            // Ajustement au plafond baleine restant
-            const remainingWhaleCapacity = maxWhaleExposure - currentWhaleExposure;
-            allocatedSizeUsdc = Math.min(allocatedSizeUsdc, remainingWhaleCapacity);
-
-            if (allocatedSizeUsdc < 1.0) {
-                const reason = `SOLDE_INSUFFISANT (Taille calculée < 1.0 USDC après application des plafonds de risque)`;
-                await this.handleRejection(trade, target, reason, config.dryRun);
-                return null;
-            }
-
-            const priceTokenId = trade.assetAddress || trade.conditionId;
-            const currentPrice = await this.executor.getCurrentBestPrice(priceTokenId, "BUY");
-            const evaluation = this.evaluateTrade.evaluate(trade, currentPrice, config);
-
-            if (!evaluation.isValid) {
-                await this.handleRejection(trade, target, evaluation.reason, config.dryRun);
-                return null;
-            }
-
-            console.log(
-                `[ReplicateTrade] Exécution ACHAT pour ${target.alias} sur ${trade.marketQuestion} (${allocatedSizeUsdc.toFixed(2)} USDC)`
-            );
-
-            const executed = await this.executor.executeBuy(trade, allocatedSizeUsdc);
-            this.lastBuyTimestampByCondition.set(trade.conditionId, Date.now());
-            await this.apiClient.recordTrade(executed);
-            await this.notifier.sendBuyAlert(executed, target);
-            return executed;
-        }
-
-        // --- BRANCHE VENTE (SELL - Gestion ALL) ---
+        // --- BRANCHE VENTE (SELL) ---
         if (trade.side === "SELL") {
-            if (!config.copySellOrders) {
+            const effectiveRules = resolveEffectiveTargetRules(config, target);
+            if (!effectiveRules.copySellOrders) {
                 console.log(
-                    `[ReplicateTrade] Copie des ventes désactivée dans la config, trade ignoré`
+                    `[ReplicateTrade] Copie des ventes désactivée pour ${target.alias}, trade ignoré`
                 );
                 return null;
             }
 
             const position = await this.apiClient.getOpenPosition(trade.conditionId);
-            const exitDecision = this.handleExit.decide(trade, position);
+            const exitDecision = this.handleExit.decide(trade, position, config);
 
             if (!exitDecision.shouldExit) {
                 console.log(
@@ -177,6 +100,144 @@ export class ReplicateTradeUseCase {
         return null;
     }
 
+    private async executeBuyOrder(
+        trade: DetectedTrade,
+        target: TargetTrader
+    ): Promise<ExecutedTrade | null> {
+        const config = await this.apiClient.getBotConfig();
+        if (!config.isBotRunning) {
+            console.log(`[ReplicateTrade] Bot en pause, trade ignoré pour ${target.alias}`);
+            return null;
+        }
+
+        const [allPositions, rawWalletBalance, metrics] = await Promise.all([
+            this.apiClient.getAllOpenPositions(),
+            this.executor.getAvailableBalanceUsdc(),
+            this.apiClient.getMetrics?.() ?? Promise.resolve(null),
+        ]);
+
+        const minReserve = config.minCashReserveUsdc ?? 5.0;
+        const {
+            effectiveBalance,
+            isAllocatedLimitHit,
+            maxBotBudget,
+            botRemainingCash,
+            sanctuarizedProfit,
+        } = this.computeEffectiveBalanceFromMetrics(
+            rawWalletBalance,
+            config,
+            allPositions,
+            metrics
+        );
+
+        if (effectiveBalance <= minReserve) {
+            const isSanctuarizedBudgetHit = isAllocatedLimitHit && botRemainingCash <= minReserve;
+            const reason = isSanctuarizedBudgetHit
+                ? `SOLDE_INSUFFISANT : Capital alloué au bot atteint (Utilisable: ${botRemainingCash.toFixed(2)} USDC <= Réserve: ${minReserve.toFixed(2)} USDC, Protégé: ${sanctuarizedProfit.toFixed(2)} USDC, Plafond max: ${maxBotBudget.toFixed(2)} USDC)`
+                : `SOLDE_INSUFFISANT : Portefeuille vide (Cash disponible: ${effectiveBalance.toFixed(2)} USDC <= Réserve min: ${minReserve.toFixed(2)} USDC)`;
+            await this.handleRejection(trade, target, reason, config.dryRun);
+            return null;
+        }
+
+        const lastBuyTime = this.lastBuyTimestampByCondition.get(trade.conditionId) ?? 0;
+        const secondsSinceLastMarketBuy =
+            lastBuyTime > 0 ? (Date.now() - lastBuyTime) / 1000 : null;
+
+        const existingMarketPositions = allPositions.filter(
+            (p) => p.conditionId === trade.conditionId && p.totalShares > 0
+        );
+        const currentMarketExposure = existingMarketPositions.reduce(
+            (sum, p) => sum + (p.totalInvestedUsdc || 0),
+            0
+        );
+        const currentWhaleExposure = allPositions
+            .filter((p) => p.targetAddress.toLowerCase() === target.address.toLowerCase())
+            .reduce((sum, p) => sum + (p.totalInvestedUsdc || 0), 0);
+
+        const simulation = simulateOrderDecision({
+            config,
+            target,
+            effectiveBalanceUsdc: effectiveBalance,
+            whaleTradeUsdc: trade.sizeUsdc,
+            marketPrice: trade.price,
+            currentMarketExposureUsdc: currentMarketExposure,
+            currentTargetExposureUsdc: currentWhaleExposure,
+            openPositionsCount: allPositions.filter((p) => p.totalShares > 0).length,
+            hasExistingPositionOnMarket: existingMarketPositions.length > 0,
+            dailyRealizedPnlUsdc: metrics?.dailyRealizedPnlUsdc ?? 0,
+            secondsSinceLastMarketBuy,
+        });
+
+        if (!simulation.accepted) {
+            const reason = simulation.rejectionReason ?? "ORDRE_REJETE";
+            await this.handleRejection(trade, target, reason, config.dryRun);
+            return null;
+        }
+
+        const priceTokenId = trade.assetAddress || trade.conditionId;
+        const currentPrice = await this.executor.getCurrentBestPrice(priceTokenId, "BUY");
+        const evaluation = this.evaluateTrade.evaluate(trade, currentPrice, config, target);
+
+        if (!evaluation.isValid) {
+            await this.handleRejection(trade, target, evaluation.reason, config.dryRun);
+            return null;
+        }
+
+        const allocatedSizeUsdc = simulation.finalOrderUsdc;
+        console.log(
+            `[ReplicateTrade] Exécution ACHAT pour ${target.alias} sur ${trade.marketQuestion} (${allocatedSizeUsdc.toFixed(2)} USDC)`
+        );
+
+        const executed = await this.executor.executeBuy(trade, allocatedSizeUsdc);
+        this.lastBuyTimestampByCondition.set(trade.conditionId, Date.now());
+        await this.apiClient.recordTrade(executed);
+        await this.notifier.sendBuyAlert(executed, target);
+        return executed;
+    }
+
+    private computeEffectiveBalanceFromMetrics(
+        rawWalletBalance: number,
+        config: RiskConfig,
+        allPositions: OpenPosition[],
+        metrics: MetricsSnapshot | null
+    ): {
+        effectiveBalance: number;
+        isAllocatedLimitHit: boolean;
+        maxBotBudget: number;
+        botRemainingCash: number;
+        sanctuarizedProfit: number;
+    } {
+        const walletInitialCapital =
+            metrics?.initialCapitalUsdc ?? config.simulatedBalanceUsdc ?? 0;
+        const realizedPnl = metrics?.realizedPnlUsdc ?? 0;
+        const peakRealizedPnl = Math.max(
+            0,
+            realizedPnl,
+            metrics?.peakRealizedPnlUsdc ?? realizedPnl
+        );
+        const totalInvested = allPositions.reduce((sum, p) => sum + (p.totalInvestedUsdc || 0), 0);
+
+        const breakdown = computeBotBudgetBreakdown({
+            dryRun: config.dryRun,
+            initialCapitalUsdc: walletInitialCapital,
+            maxAllocatedCapitalUsdc: config.maxAllocatedCapitalUsdc ?? 0,
+            profitReinvestmentPercent: config.profitReinvestmentPercent ?? 50.0,
+            realizedPnlUsdc: realizedPnl,
+            peakRealizedPnlUsdc: peakRealizedPnl,
+            totalInvestedUsdc: totalInvested,
+            availableCashUsdc: rawWalletBalance,
+        });
+
+        const safeRaw = Math.max(0, rawWalletBalance);
+        return {
+            effectiveBalance: breakdown.botUsableCashUsdc,
+            isAllocatedLimitHit: breakdown.botUsableCashUsdc < safeRaw,
+            maxBotBudget: breakdown.maxBotBudgetUsdc,
+            botRemainingCash: breakdown.botUsableCashUsdc,
+            sanctuarizedProfit: breakdown.sanctuarizedProfitUsdc,
+        };
+    }
+
     async calculateEffectiveBalance(
         rawWalletBalance: number,
         config: RiskConfig,
@@ -186,60 +247,15 @@ export class ReplicateTradeUseCase {
         isAllocatedLimitHit: boolean;
         maxBotBudget: number;
         botRemainingCash: number;
+        sanctuarizedProfit: number;
     }> {
         const metrics = (await this.apiClient.getMetrics?.()) ?? null;
-        const baseCapital =
-            config.maxAllocatedCapitalUsdc && config.maxAllocatedCapitalUsdc > 0
-                ? config.maxAllocatedCapitalUsdc
-                : (metrics?.initialCapitalUsdc ?? config.simulatedBalanceUsdc ?? 0);
-
-        const reinvestPercent = config.profitReinvestmentPercent ?? 50.0;
-        const reinvestRate = reinvestPercent / 100;
-
-        // Si réinvestissement à 100% et aucun plafond de capital explicite, le bot peut utiliser tout le solde
-        if (
-            reinvestPercent >= 100 &&
-            (!config.maxAllocatedCapitalUsdc || config.maxAllocatedCapitalUsdc <= 0)
-        ) {
-            return {
-                effectiveBalance: rawWalletBalance,
-                isAllocatedLimitHit: false,
-                maxBotBudget: rawWalletBalance,
-                botRemainingCash: rawWalletBalance,
-            };
-        }
-
-        // Si aucun capital de base n'est identifiable, fallback sur le solde brut
-        if (baseCapital <= 0) {
-            return {
-                effectiveBalance: rawWalletBalance,
-                isAllocatedLimitHit: false,
-                maxBotBudget: rawWalletBalance,
-                botRemainingCash: rawWalletBalance,
-            };
-        }
-
-        const realizedPnl = metrics?.realizedPnlUsdc ?? 0;
-        // High-Water Mark : la part sanctuarisée reste verrouillée sur le pic de gains réalisés,
-        // ainsi une défaite (payout = 0) ne réduit jamais le coffre protégé et ne débloque aucun cash supplémentaire.
-        const peakRealizedPnl = Math.max(
-            0,
-            realizedPnl,
-            metrics?.peakRealizedPnlUsdc ?? realizedPnl
+        return this.computeEffectiveBalanceFromMetrics(
+            rawWalletBalance,
+            config,
+            allPositions,
+            metrics
         );
-        const sanctuarizedProfit = peakRealizedPnl * (1 - reinvestRate);
-        const maxBotBudget = Math.max(0, baseCapital + realizedPnl - sanctuarizedProfit);
-
-        const totalInvested = allPositions.reduce((sum, p) => sum + (p.totalInvestedUsdc || 0), 0);
-        const botRemainingCash = Math.max(0, maxBotBudget - totalInvested);
-        const effectiveBalance = Math.min(rawWalletBalance, botRemainingCash);
-
-        return {
-            effectiveBalance,
-            isAllocatedLimitHit: botRemainingCash < rawWalletBalance,
-            maxBotBudget,
-            botRemainingCash,
-        };
     }
 
     private async handleRejection(

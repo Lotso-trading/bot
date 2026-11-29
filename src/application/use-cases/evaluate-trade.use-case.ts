@@ -1,4 +1,9 @@
-import type { DetectedTrade, RiskConfig } from "@lotso-trading/shared";
+import {
+    type DetectedTrade,
+    type RiskConfig,
+    resolveEffectiveTargetRules,
+    type TargetTrader,
+} from "@lotso-trading/shared";
 
 export type EvaluationOutcome =
     | { readonly isValid: true; readonly slippagePercent: number }
@@ -8,7 +13,8 @@ export class EvaluateTradeUseCase {
     evaluate(
         trade: DetectedTrade,
         currentMarketPrice: number | null,
-        riskConfig: RiskConfig
+        riskConfig: RiskConfig,
+        target?: Partial<TargetTrader> | null
     ): EvaluationOutcome {
         // 0. Vérification de validité du conditionId (ne doit pas être une adresse Ethereum de contrat)
         if (
@@ -30,23 +36,37 @@ export class EvaluateTradeUseCase {
             };
         }
 
-        // 1. Vérification des bornes de cote
-        if (trade.price < riskConfig.minPrice) {
+        // 1. Vérification des bornes de cote (globales ou surchargées par la baleine)
+        const rules = resolveEffectiveTargetRules(riskConfig, target);
+        if (rules.isPriceRangeInvalid) {
             return {
                 isValid: false,
-                reason: `COTE_TROP_FAIBLE (Cote: ${trade.price.toFixed(3)} < Min: ${riskConfig.minPrice.toFixed(3)})`,
+                reason: `BORNES_COTES_INVALIDES (Min ${rules.minPrice.toFixed(3)} >= Max ${rules.maxPrice.toFixed(3)})`,
             };
         }
 
-        if (trade.price > riskConfig.maxPrice) {
+        if (trade.price < rules.minPrice) {
             return {
                 isValid: false,
-                reason: `COTE_TROP_ELEVEE (Cote: ${trade.price.toFixed(3)} > Max: ${riskConfig.maxPrice.toFixed(3)})`,
+                reason: `COTE_TROP_FAIBLE (Cote: ${trade.price.toFixed(3)} < Min: ${rules.minPrice.toFixed(3)})`,
             };
         }
 
-        // 2. Si le prix du carnet n'est pas disponible, on applique une vérification conservatrice
+        if (trade.price > rules.maxPrice) {
+            return {
+                isValid: false,
+                reason: `COTE_TROP_ELEVEE (Cote: ${trade.price.toFixed(3)} > Max: ${rules.maxPrice.toFixed(3)})`,
+            };
+        }
+
+        // 2. Si le prix du carnet n'est pas disponible : mode strict ou tolérant
         if (currentMarketPrice === null) {
+            if (riskConfig.rejectWhenOrderbookUnavailable) {
+                return {
+                    isValid: false,
+                    reason: "PRIX_CARNET_INDISPONIBLE (Prix du carnet CLOB introuvable — rejet strict activé)",
+                };
+            }
             return {
                 isValid: true,
                 slippagePercent: 0,

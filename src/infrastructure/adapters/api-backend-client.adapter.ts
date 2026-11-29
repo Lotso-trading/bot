@@ -1,9 +1,10 @@
-import type {
-    ClosePositionInput,
-    ExecutedTrade,
-    OpenPosition,
-    RiskConfig,
-    TargetTrader,
+import {
+    type ClosePositionInput,
+    DEFAULT_RISK_CONFIG,
+    type ExecutedTrade,
+    type OpenPosition,
+    type RiskConfig,
+    type TargetTrader,
 } from "@lotso-trading/shared";
 import axios from "axios";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
@@ -51,27 +52,17 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         }
 
         return {
-            balancePercentPerTrade: 0.03,
-            maxSlippagePercent: 2.0,
-            maxCapPerTradeUsdc: 50.0,
-            maxExposurePerMarketUsdc: 150.0,
-            maxExposurePerTargetUsdc: 300.0,
-            minCashReserveUsdc: 5.0,
-            minPrice: 0.05,
-            maxPrice: 0.9,
-            copySellOrders: true,
-            dryRun: true,
-            simulatedBalanceUsdc: 1000.0,
-            maxAllocatedCapitalUsdc: 0,
-            profitReinvestmentPercent: 50.0,
-            isBotRunning: true,
+            ...DEFAULT_RISK_CONFIG,
             isBotOnline: true,
         };
     }
 
-    async sendHeartbeat(version?: string): Promise<void> {
+    async sendHeartbeat(version?: string, dryRun?: boolean): Promise<void> {
         try {
-            await axios.post(`${this.baseUrl}/api/config/heartbeat`, version ? { version } : {}, {
+            const payload: { version?: string; dryRun?: boolean } = {};
+            if (version) payload.version = version;
+            if (typeof dryRun === "boolean") payload.dryRun = dryRun;
+            await axios.post(`${this.baseUrl}/api/config/heartbeat`, payload, {
                 timeout: 3000,
             });
         } catch (_err: unknown) {
@@ -114,6 +105,7 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
     async getMetrics(): Promise<{
         realizedPnlUsdc: number;
+        dailyRealizedPnlUsdc?: number;
         peakRealizedPnlUsdc?: number;
         availableCashUsdc?: number;
         initialCapitalUsdc?: number;
@@ -124,6 +116,7 @@ export class ApiBackendClientAdapter implements IApiClientPort {
                 success: boolean;
                 data?: {
                     realizedPnlUsdc: number;
+                    dailyRealizedPnlUsdc?: number;
                     peakRealizedPnlUsdc?: number;
                     availableCashUsdc?: number;
                     initialCapitalUsdc?: number;

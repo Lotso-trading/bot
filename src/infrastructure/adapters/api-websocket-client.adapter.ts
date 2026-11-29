@@ -27,7 +27,8 @@ export class ApiWebSocketClientAdapter {
 
     constructor(
         private readonly wsUrl: string,
-        private readonly botVersion?: string
+        private readonly botVersion?: string,
+        private readonly dryRun?: boolean
     ) {}
 
     connect(): void {
@@ -39,13 +40,15 @@ export class ApiWebSocketClientAdapter {
         if (!this.isRunning) return;
 
         try {
-            // Connexion avec identification role=bot & version
+            // Connexion avec identification role=bot, version & mode dryRun effectif
             const versionParam = this.botVersion
                 ? `&version=${encodeURIComponent(this.botVersion)}`
                 : "";
+            const dryRunParam =
+                typeof this.dryRun === "boolean" ? `&dryRun=${String(this.dryRun)}` : "";
             const url = this.wsUrl.includes("?")
-                ? `${this.wsUrl}&role=bot${versionParam}`
-                : `${this.wsUrl}?role=bot${versionParam}`;
+                ? `${this.wsUrl}&role=bot${versionParam}${dryRunParam}`
+                : `${this.wsUrl}?role=bot${versionParam}${dryRunParam}`;
 
             this.socket = new WebSocket(url);
 
@@ -57,6 +60,7 @@ export class ApiWebSocketClientAdapter {
                             event: "bot:identify",
                             role: "bot",
                             version: this.botVersion,
+                            ...(typeof this.dryRun === "boolean" ? { dryRun: this.dryRun } : {}),
                         })
                     );
                 } catch (_err: unknown) {

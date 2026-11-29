@@ -1,4 +1,9 @@
-import type { DetectedTrade, OpenPosition } from "@lotso-trading/shared";
+import type {
+    DetectedTrade,
+    OpenPosition,
+    RiskConfig,
+    SellExitStrategy,
+} from "@lotso-trading/shared";
 
 export type ExitDecision =
     | {
@@ -13,7 +18,11 @@ export type ExitDecision =
       };
 
 export class HandleExitUseCase {
-    decide(whaleTrade: DetectedTrade, position: OpenPosition | null): ExitDecision {
+    decide(
+        whaleTrade: DetectedTrade,
+        position: OpenPosition | null,
+        config?: Pick<RiskConfig, "sellExitStrategy" | "sellExitPercent">
+    ): ExitDecision {
         if (!position || position.totalShares <= 0) {
             return {
                 shouldExit: false,
@@ -21,8 +30,44 @@ export class HandleExitUseCase {
             };
         }
 
-        // Si la baleine vend un montant très important par rapport à notre position ou si c'est une sortie totale
-        // On liquide 100% de notre position
+        const strategy: SellExitStrategy = config?.sellExitStrategy ?? "FULL_EXIT";
+
+        if (strategy === "FULL_EXIT") {
+            return {
+                shouldExit: true,
+                sharesToSell: position.totalShares,
+                isFullExit: true,
+                position,
+            };
+        }
+
+        if (strategy === "FIXED_PERCENT") {
+            const percent = Math.min(100, Math.max(1, Number(config?.sellExitPercent ?? 100)));
+            if (percent >= 100) {
+                return {
+                    shouldExit: true,
+                    sharesToSell: position.totalShares,
+                    isFullExit: true,
+                    position,
+                };
+            }
+
+            const computed = Math.floor(position.totalShares * (percent / 100) * 100) / 100;
+            const remaining = position.totalShares - computed;
+            const sharesToSell =
+                remaining < 1 || computed < 1
+                    ? position.totalShares
+                    : Math.min(position.totalShares, computed);
+
+            return {
+                shouldExit: true,
+                sharesToSell,
+                isFullExit: sharesToSell >= position.totalShares,
+                position,
+            };
+        }
+
+        // PROPORTIONAL : ratio direct entre parts vendues par la baleine et parts détenues
         if (whaleTrade.sizeShares >= position.totalShares * 0.95) {
             return {
                 shouldExit: true,
@@ -32,10 +77,12 @@ export class HandleExitUseCase {
             };
         }
 
-        // Sortie partielle proportionnelle
-        const ratio = Math.min(1.0, whaleTrade.sizeShares / (whaleTrade.sizeShares * 1.5));
-        const calculatedShares = Math.floor(position.totalShares * ratio);
-        const sharesToSell = Math.max(1, Math.min(position.totalShares, calculatedShares));
+        const ratio = Math.min(1.0, Math.max(0.01, whaleTrade.sizeShares / position.totalShares));
+        const computed = Math.floor(position.totalShares * ratio * 100) / 100;
+        const sharesToSell =
+            position.totalShares - computed < 1
+                ? position.totalShares
+                : Math.max(1, Math.min(position.totalShares, computed));
 
         return {
             shouldExit: true,
