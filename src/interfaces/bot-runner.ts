@@ -1,4 +1,9 @@
-import type { DetectedTrade, TargetTrader } from "@lotso-trading/shared";
+import {
+    type DetectedTrade,
+    formatBuildVersion,
+    parseDenoJsonVersion,
+    type TargetTrader,
+} from "@lotso-trading/shared";
 import { AutoRedeemUseCase } from "../application/use-cases/auto-redeem.use-case.ts";
 import { ReplicateTradeUseCase } from "../application/use-cases/replicate-trade.use-case.ts";
 import { SettlePositionsUseCase } from "../application/use-cases/settle-positions.use-case.ts";
@@ -12,17 +17,43 @@ import { PolygonRpcTrackerAdapter } from "../infrastructure/adapters/polygon-rpc
 import { PolymarketApiTrackerAdapter } from "../infrastructure/adapters/polymarket-api-tracker.adapter.ts";
 import { PolymarketClobAdapter } from "../infrastructure/adapters/polymarket-clob.adapter.ts";
 
-function readBotVersion(): string {
-    const envVersion = Deno.env.get("BOT_VERSION");
-    if (envVersion) return envVersion;
+function readVersionFromJson(fileUrl: URL, fallback: string): string {
     try {
-        const denoJsonUrl = new URL("../../deno.json", import.meta.url);
-        const parsed = JSON.parse(Deno.readTextFileSync(denoJsonUrl)) as { version?: string };
-        if (parsed.version) return parsed.version;
+        const raw = Deno.readTextFileSync(fileUrl);
+        return parseDenoJsonVersion(raw, fallback);
     } catch {
         // Fallback par défaut
     }
-    return "1.0.0";
+    return fallback;
+}
+
+export function readBotVersion(): string {
+    const envVersion = Deno.env.get("BOT_VERSION")?.trim();
+    if (envVersion) return formatBuildVersion(envVersion);
+    return readVersionFromJson(new URL("../../deno.json", import.meta.url), "1.0.0");
+}
+
+export function readSharedVersion(): string {
+    const envVersion = Deno.env.get("SHARED_VERSION")?.trim();
+    if (envVersion) return formatBuildVersion(envVersion);
+
+    try {
+        const resolvedShared = import.meta.resolve("@lotso-trading/shared");
+        if (!resolvedShared.includes("/packages/shared/src/")) {
+            const installedVersion = readVersionFromJson(
+                new URL("../package.json", resolvedShared),
+                ""
+            );
+            if (installedVersion) return installedVersion;
+        }
+    } catch {
+        // Fallback workspace deno.json
+    }
+
+    return readVersionFromJson(
+        new URL("../../../../packages/shared/deno.json", import.meta.url),
+        "1.0.0"
+    );
 }
 
 export class BotRunner {
@@ -38,8 +69,12 @@ export class BotRunner {
     }
 
     async start(): Promise<void> {
+        const botVersion = readBotVersion();
+        const sharedVersion = readSharedVersion();
+
         console.log("=================================================");
         console.log("🚀 Démarrage de Lotso Copy-Trading Bot");
+        console.log(`Version : v${botVersion} | Shared : v${sharedVersion}`);
         console.log(
             `Mode d'exécution : ${this.config.dryRun ? "PAPER TRADING (SIMULATION)" : "LIVE CLOB RÉEL"}`
         );
@@ -47,7 +82,6 @@ export class BotRunner {
 
         this.isRunning = true;
 
-        const botVersion = readBotVersion();
         const apiClient = new ApiBackendClientAdapter(this.config.apiInternalUrl);
         await apiClient.sendHeartbeat(botVersion, this.config.dryRun);
         const notifier = new DiscordWebhookAdapter({

@@ -1,4 +1,4 @@
-import { assertEquals } from "jsr:@std/assert";
+import { assertEquals, assertMatch } from "jsr:@std/assert";
 import {
     DEFAULT_RISK_CONFIG,
     type DetectedTrade,
@@ -1694,4 +1694,10 @@ Deno.test("ReplicateTradeUseCase - persiste tous les trades baleines (pause, rej
     // 3. Vente baleine sans position ouverte -> enregistrée en SKIPPED_SELL
     await useCase.execute(makeSignal("w-sell-1", "SELL"), target);
     assertEquals(recordedWhaleTrades[3]?.botAction, "SKIPPED_SELL");
+});
+
+Deno.test("BotRunner version helpers - lit les versions bot et shared avec build", async () => {
+    const { readBotVersion, readSharedVersion } = await import("../src/interfaces/bot-runner.ts");
+    assertMatch(readBotVersion(), /^\d+\.\d+\.\d+ \(build #\d+\)$/);
+    assertMatch(readSharedVersion(), /^\d+\.\d+\.\d+ \(build #\d+\)$/);
 });
