@@ -1,61 +1,108 @@
 import type { DetectedTrade, ExecutedTrade, OpenPosition } from "@lotso-trading/shared";
-import { ClobClient, OrderType, Side } from "@polymarket/clob-client";
-import { createWalletClient, http } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
-import { polygon } from "viem/chains";
-import type { IExecutorPort } from "../../domain/ports/executor.port.ts";
+import {
+    AssetType,
+    OrderPostStatus,
+    OrderSide,
+    OrderType,
+    type SecureClient,
+} from "@polymarket/client";
+import { fetchBalanceAllowance } from "@polymarket/client/actions";
+import type { ExecutionOptions, IExecutorPort } from "../../domain/ports/executor.port.ts";
+import {
+    type BalanceAllowanceFetcher,
+    type BalanceAllowanceResult,
+    createPolymarketSecureClient,
+    type SecureClientLike,
+} from "./polymarket-client.factory.ts";
 import { PolymarketRedeemerAdapter } from "./polymarket-redeemer.adapter.ts";
 
+export interface PolymarketClobAdapterDependencies {
+    clientFactory?: () => Promise<SecureClientLike>;
+    balanceFetcher?: BalanceAllowanceFetcher;
+    redeemer?: PolymarketRedeemerAdapter;
+}
+
+function clampPriceBound(price: number): number {
+    return Math.min(0.999, Math.max(0.001, Number(price.toFixed(4))));
+}
+
+function parsePositiveNumber(value: string | number | undefined): number {
+    if (value === undefined) return 0;
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function roundUsdcCents(value: number): number {
+    return Math.round(value * 100) / 100;
+}
+
+function toBigIntAllowance(value: bigint | string): bigint {
+    try {
+        return typeof value === "bigint" ? value : BigInt(value);
+    } catch {
+        return 0n;
+    }
+}
+
 export class PolymarketClobAdapter implements IExecutorPort {
-    private client: ClobClient | null = null;
-    private readonly chainId = 137;
+    private clientPromise: Promise<SecureClientLike> | null = null;
+    private readonly redeemer: PolymarketRedeemerAdapter;
 
     constructor(
-        private readonly host: string,
-        private readonly privateKey: string,
-        private readonly signatureType = 0,
+        _host: string,
+        private readonly privateKeyValue: string,
+        private readonly signatureType = 1,
         private readonly funderAddress?: string,
         private readonly relayerUrl = "https://relayer-v2.polymarket.com",
-        private readonly rpcUrl = "https://polygon-rpc.com"
-    ) {}
-
-    private async getClient(): Promise<ClobClient> {
-        if (this.client) return this.client;
-
-        if (!this.privateKey || this.privateKey.startsWith("your_")) {
-            throw new Error(
-                "Clé privée Polymarket invalide ou non configurée dans .env (POLYMARKET_PRIVATE_KEY)"
+        private readonly rpcUrl = "https://polygon-rpc.com",
+        private readonly deps?: PolymarketClobAdapterDependencies
+    ) {
+        this.redeemer =
+            this.deps?.redeemer ??
+            new PolymarketRedeemerAdapter(
+                this.privateKeyValue,
+                this.funderAddress,
+                this.signatureType,
+                this.rpcUrl,
+                this.relayerUrl,
+                false,
+                () => this.getClient()
             );
+    }
+
+    private getClient(): Promise<SecureClientLike> {
+        if (!this.clientPromise) {
+            const loader: Promise<SecureClientLike> = this.deps?.clientFactory
+                ? this.deps.clientFactory()
+                : createPolymarketSecureClient({
+                      privateKeyValue: this.privateKeyValue,
+                      funderAddress: this.funderAddress,
+                      signatureType: this.signatureType,
+                      rpcUrl: this.rpcUrl,
+                  });
+
+            const pending = loader.catch((err: unknown) => {
+                this.clientPromise = null;
+                throw err;
+            });
+            this.clientPromise = pending;
+            return pending;
         }
+        return this.clientPromise;
+    }
 
-        const formattedKey = (
-            this.privateKey.startsWith("0x") ? this.privateKey : `0x${this.privateKey}`
-        ) as `0x${string}`;
-
-        const account = privateKeyToAccount(formattedKey);
-        const signer = createWalletClient({
-            account,
-            chain: polygon,
-            transport: http(),
-        });
-
-        const initialClient = new ClobClient(this.host, this.chainId, signer);
-        const creds = await initialClient.createOrDeriveApiKey();
-
-        this.client = new ClobClient(
-            this.host,
-            this.chainId,
-            signer,
-            creds,
-            this.signatureType,
-            this.funderAddress
-        );
-
-        return this.client;
+    private async fetchBalance(
+        client: SecureClientLike,
+        request: { assetType: AssetType; assetId?: string }
+    ): Promise<BalanceAllowanceResult> {
+        if (this.deps?.balanceFetcher) {
+            return await this.deps.balanceFetcher(client, request);
+        }
+        return await fetchBalanceAllowance(client as SecureClient, request);
     }
 
     resolveTokenId(tradeOrPosition: { assetAddress?: string; conditionId: string }): string {
-        // Si assetAddress est défini et correspond à un token ID ERC1155 (entier décimal ou identifiant différent d'une adresse de contrat 40 hex)
+        // Si assetAddress est défini et correspond à un token ID ERC1155 / position ID V2
         if (
             tradeOrPosition.assetAddress &&
             tradeOrPosition.assetAddress.length > 20 &&
@@ -66,98 +113,137 @@ export class PolymarketClobAdapter implements IExecutorPort {
         return tradeOrPosition.conditionId;
     }
 
-    private async getRoundedPrice(
-        client: ClobClient,
-        tokenId: string,
-        targetPrice: number
-    ): Promise<number> {
-        try {
-            const tickSizeStr = await client.getTickSize(tokenId);
-            const tickSize = Number(tickSizeStr) || 0.01;
-            const rounded = Math.round(targetPrice / tickSize) * tickSize;
-            return Math.round(rounded * 1000) / 1000;
-        } catch (_err: unknown) {
-            return Math.round(targetPrice * 100) / 100;
-        }
+    async ensureApprovals(): Promise<void> {
+        await this.redeemer.ensureTradingApprovals();
     }
 
     async getAvailableBalanceUsdc(): Promise<number> {
         try {
             const client = await this.getClient();
-            const balanceObj = (await client.getBalanceAllowance()) as {
-                balance?: string;
-                allowance?: string;
-            };
+            const bal = await this.fetchBalance(client, {
+                assetType: AssetType.COLLATERAL,
+            });
+            const rawBalance = Number(bal.balance);
+            const balanceUsdc = Number.isFinite(rawBalance) ? rawBalance / 1e6 : 0;
 
-            if (balanceObj && typeof balanceObj.balance === "string") {
-                const balanceUsdc = Number(balanceObj.balance) / 1e6;
-                const allowanceUsdc = balanceObj.allowance ? Number(balanceObj.allowance) / 1e6 : 0;
+            const hasAllowance = Object.values(bal.allowances ?? {}).some(
+                (val) => toBigIntAllowance(val) > 0n
+            );
 
-                if (allowanceUsdc <= 0 && balanceUsdc > 0) {
-                    console.warn(
-                        `[ClobAdapter] ATTENTION : Solde disponible ${balanceUsdc.toFixed(2)} USDC mais ALLOWANCE CLOB = 0 USDC ! Les ordres réels seront rejetés tant que l'allowance n'est pas activée sur Polymarket.`
-                    );
-                }
-
-                return balanceUsdc;
+            if (!hasAllowance && balanceUsdc > 0) {
+                console.warn(
+                    `[ClobAdapter] ATTENTION : Solde Cash disponible ${balanceUsdc.toFixed(2)} pUSD mais ALLOWANCE CLOB V2 = 0 ! Exécutez setupTradingApprovals() (--approve) avant d'envoyer des ordres réels.`
+                );
             }
+
+            return roundUsdcCents(balanceUsdc);
         } catch (err: unknown) {
             console.warn("[ClobAdapter] Impossible de lire le solde CLOB:", err);
+            return 0;
         }
-        return 0;
     }
 
     async getCurrentBestPrice(conditionId: string, side: "BUY" | "SELL"): Promise<number | null> {
         try {
             const client = await this.getClient();
             const tokenId = this.resolveTokenId({ conditionId });
-            const res = await client.getPrice(tokenId, side === "BUY" ? Side.BUY : Side.SELL);
-            if (res?.price) {
-                return Number(res.price);
+            const priceStr = await client.fetchPrice({
+                assetId: tokenId,
+                side: side === "BUY" ? OrderSide.BUY : OrderSide.SELL,
+            });
+            const price = Number(priceStr);
+            if (Number.isFinite(price) && price > 0) {
+                return price;
             }
         } catch (_err: unknown) {
-            // Ignoré
+            // Ignoré lorsque le carnet est vide ou indisponible
         }
         return null;
     }
 
-    async executeBuy(trade: DetectedTrade, sizeUsdc: number): Promise<ExecutedTrade> {
+    private async resolveAvailableConditionalShares(
+        client: SecureClientLike,
+        tokenId: string
+    ): Promise<number | null> {
+        for (const assetType of [AssetType.CONDITIONAL_V2, AssetType.CONDITIONAL]) {
+            try {
+                const res = await this.fetchBalance(client, {
+                    assetType,
+                    assetId: tokenId,
+                });
+                const raw = Number(res.balance);
+                if (Number.isFinite(raw) && raw > 0) {
+                    return raw / 1e6;
+                }
+            } catch (_err: unknown) {
+                // Essaie le type d'actif suivant si non supporté pour cet assetId
+            }
+        }
+        return null;
+    }
+
+    async executeBuy(
+        trade: DetectedTrade,
+        sizeUsdc: number,
+        options?: ExecutionOptions
+    ): Promise<ExecutedTrade> {
+        if (!Number.isFinite(sizeUsdc) || sizeUsdc <= 0) {
+            throw new Error(`CLOB_REJECTION (Montant d'achat invalide: ${sizeUsdc} USDC)`);
+        }
+
         const client = await this.getClient();
         const tokenId = this.resolveTokenId(trade);
-        const rawMarketPrice = (await this.getCurrentBestPrice(tokenId, "BUY")) ?? trade.price;
-        const marketPrice = await this.getRoundedPrice(client, tokenId, rawMarketPrice);
-        const shares = Math.floor((sizeUsdc / marketPrice) * 100) / 100;
+        const orderType = options?.orderType === "FOK" ? OrderType.FOK : OrderType.FAK;
+        const spendUsdc = roundUsdcCents(sizeUsdc);
+
+        const referencePrice =
+            options?.targetPrice && options.targetPrice > 0 ? options.targetPrice : trade.price;
+        let maxPrice: number | undefined;
+        if (
+            options?.maxSlippagePercent !== undefined &&
+            Number.isFinite(options.maxSlippagePercent) &&
+            options.maxSlippagePercent >= 0 &&
+            referencePrice > 0
+        ) {
+            maxPrice = clampPriceBound(referencePrice * (1 + options.maxSlippagePercent / 100));
+        }
 
         console.log(
-            `[ClobAdapter] Soumission ordre ACHAT CLOB : tokenID=${tokenId.slice(0, 16)}... price=${marketPrice} size=${shares}`
+            `[ClobAdapter] Soumission ordre ACHAT ${orderType} : assetId=${tokenId.slice(0, 16)}... amount=${spendUsdc} pUSD maxPrice=${maxPrice ?? "none"} (wallet=${client.account.wallet})`
         );
 
-        const order = await client.createOrder({
-            tokenID: tokenId,
-            price: marketPrice,
-            side: Side.BUY,
-            size: shares,
+        const response = await client.placeMarketOrder({
+            assetId: tokenId,
+            side: OrderSide.BUY,
+            amount: spendUsdc,
+            maxSpend: spendUsdc,
+            ...(maxPrice !== undefined ? { maxPrice } : {}),
+            orderType,
         });
 
-        const response = (await client.postOrder(order, OrderType.FOK)) as {
-            success?: boolean;
-            orderID?: string;
-            errorMsg?: string;
-            status?: string;
-        };
-
-        if (response && (response.success === false || response.errorMsg)) {
+        if (!response.ok) {
             throw new Error(
-                `CLOB_REJECTION (Achat refusé par Polymarket): ${response.errorMsg || "Ordre FOK non exécuté par le carnet"}`
+                `CLOB_REJECTION (Achat refusé par Polymarket [${response.code}]): ${response.message}`
             );
         }
 
-        if (!response?.orderID && response?.status !== "matched" && response?.status !== "live") {
-            throw new Error(`CLOB_ERROR (Aucun orderID retourné par Polymarket pour l'achat)`);
+        const actualCost = parsePositiveNumber(response.makingAmount);
+        const actualShares = parsePositiveNumber(response.takingAmount);
+
+        if (response.status !== OrderPostStatus.MATCHED || actualCost <= 0 || actualShares <= 0) {
+            throw new Error(
+                `CLOB_REJECTION (Ordre ${orderType} non exécuté: status=${response.status}, liquidité insuffisante sous le slippage max)`
+            );
         }
 
-        const orderId = response?.orderID || `order_${Date.now()}`;
-        const slippagePercent = ((marketPrice - trade.price) / trade.price) * 100;
+        const executedPrice = Math.min(
+            1,
+            Math.max(0, Number((actualCost / actualShares).toFixed(6)))
+        );
+        const targetPrice = Math.min(1, Math.max(0, trade.price));
+        const slippagePercent =
+            targetPrice > 0 ? ((executedPrice - targetPrice) / targetPrice) * 100 : 0;
+        const txHash = response.transactionsHashes?.find((h) => h.length > 0);
 
         return {
             id: `clob_buy_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
@@ -171,14 +257,15 @@ export class PolymarketClobAdapter implements IExecutorPort {
             outcomeLabel: trade.outcomeLabel,
             endDate: trade.endDate,
             side: "BUY",
-            targetPrice: trade.price,
-            executedPrice: marketPrice,
+            targetPrice,
+            executedPrice,
             slippagePercent,
-            shares,
-            costUsdc: Math.round(shares * marketPrice * 100) / 100,
+            shares: actualShares,
+            costUsdc: roundUsdcCents(actualCost),
             whaleShares: trade.sizeShares,
             whaleSizeUsdc: trade.sizeUsdc,
-            orderId: String(orderId),
+            orderId: String(response.orderId),
+            ...(txHash ? { transactionHash: txHash } : {}),
             status: "FILLED",
             isDryRun: false,
             executedAt: Date.now(),
@@ -189,41 +276,79 @@ export class PolymarketClobAdapter implements IExecutorPort {
         position: OpenPosition,
         sharesToSell: number,
         marketPrice: number,
-        targetAddress: string
+        targetAddress: string,
+        options?: ExecutionOptions
     ): Promise<ExecutedTrade> {
+        if (!Number.isFinite(sharesToSell) || sharesToSell <= 0) {
+            throw new Error(`CLOB_REJECTION (Quantité de parts invalide: ${sharesToSell})`);
+        }
+
         const client = await this.getClient();
         const tokenId = this.resolveTokenId(position);
-        const roundedPrice = await this.getRoundedPrice(client, tokenId, marketPrice);
+        const orderType = options?.orderType === "FOK" ? OrderType.FOK : OrderType.FAK;
 
-        console.log(
-            `[ClobAdapter] Soumission ordre VENTE CLOB : tokenID=${tokenId.slice(0, 16)}... price=${roundedPrice} size=${sharesToSell}`
-        );
+        const onChainShares = await this.resolveAvailableConditionalShares(client, tokenId);
+        const clampedShares =
+            onChainShares !== null && onChainShares > 0
+                ? Math.min(sharesToSell, Math.floor(onChainShares * 10000) / 10000)
+                : sharesToSell;
+        const safeShares = Math.floor(clampedShares * 10000) / 10000;
 
-        const order = await client.createOrder({
-            tokenID: tokenId,
-            price: roundedPrice,
-            side: Side.SELL,
-            size: sharesToSell,
-        });
-
-        const response = (await client.postOrder(order, OrderType.FOK)) as {
-            success?: boolean;
-            orderID?: string;
-            errorMsg?: string;
-            status?: string;
-        };
-
-        if (response && (response.success === false || response.errorMsg)) {
+        if (safeShares <= 0) {
             throw new Error(
-                `CLOB_REJECTION (Vente refusée par Polymarket): ${response.errorMsg || "Ordre FOK non exécuté par le carnet"}`
+                `CLOB_REJECTION (Solde de parts nul ou insuffisant pour vendre ${tokenId.slice(0, 16)}...)`
             );
         }
 
-        if (!response?.orderID && response?.status !== "matched" && response?.status !== "live") {
-            throw new Error(`CLOB_ERROR (Aucun orderID retourné par Polymarket pour la vente)`);
+        let minPrice: number | undefined;
+        if (
+            options?.maxSlippagePercent !== undefined &&
+            Number.isFinite(options.maxSlippagePercent) &&
+            options.maxSlippagePercent >= 0 &&
+            marketPrice > 0
+        ) {
+            minPrice = clampPriceBound(marketPrice * (1 - options.maxSlippagePercent / 100));
         }
 
-        const orderId = response?.orderID || `sell_${Date.now()}`;
+        console.log(
+            `[ClobAdapter] Soumission ordre VENTE ${orderType} : assetId=${tokenId.slice(0, 16)}... shares=${safeShares} minPrice=${minPrice ?? "none"} (wallet=${client.account.wallet})`
+        );
+
+        const response = await client.placeMarketOrder({
+            assetId: tokenId,
+            side: OrderSide.SELL,
+            shares: safeShares,
+            ...(minPrice !== undefined ? { minPrice } : {}),
+            orderType,
+        });
+
+        if (!response.ok) {
+            throw new Error(
+                `CLOB_REJECTION (Vente refusée par Polymarket [${response.code}]): ${response.message}`
+            );
+        }
+
+        const actualShares = parsePositiveNumber(response.makingAmount);
+        const actualProceeds = parsePositiveNumber(response.takingAmount);
+
+        if (
+            response.status !== OrderPostStatus.MATCHED ||
+            actualShares <= 0 ||
+            actualProceeds <= 0
+        ) {
+            throw new Error(
+                `CLOB_REJECTION (Ordre VENTE ${orderType} non exécuté: status=${response.status}, liquidité insuffisante sous le minPrice)`
+            );
+        }
+
+        const executedPrice = Math.min(
+            1,
+            Math.max(0, Number((actualProceeds / actualShares).toFixed(6)))
+        );
+        const targetPrice = Math.min(1, Math.max(0, marketPrice));
+        const slippagePercent =
+            targetPrice > 0 ? ((targetPrice - executedPrice) / targetPrice) * 100 : 0;
+        const txHash = response.transactionsHashes?.find((h) => h.length > 0);
 
         return {
             id: `clob_sell_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
@@ -236,12 +361,13 @@ export class PolymarketClobAdapter implements IExecutorPort {
             marketQuestion: position.marketQuestion,
             outcomeLabel: position.outcomeLabel,
             side: "SELL",
-            targetPrice: roundedPrice,
-            executedPrice: roundedPrice,
-            slippagePercent: 0,
-            shares: sharesToSell,
-            costUsdc: Math.round(sharesToSell * roundedPrice * 100) / 100,
-            orderId: String(orderId),
+            targetPrice,
+            executedPrice,
+            slippagePercent,
+            shares: actualShares,
+            costUsdc: roundUsdcCents(actualProceeds),
+            orderId: String(response.orderId),
+            ...(txHash ? { transactionHash: txHash } : {}),
             status: "FILLED",
             isDryRun: false,
             executedAt: Date.now(),
@@ -249,14 +375,6 @@ export class PolymarketClobAdapter implements IExecutorPort {
     }
 
     async redeemWinningPosition(conditionId: string): Promise<string> {
-        const redeemer = new PolymarketRedeemerAdapter(
-            this.privateKey,
-            this.funderAddress,
-            this.signatureType,
-            this.rpcUrl,
-            this.relayerUrl,
-            false
-        );
-        return await redeemer.redeemWinningPosition(conditionId);
+        return await this.redeemer.redeemWinningPosition(conditionId);
     }
 }

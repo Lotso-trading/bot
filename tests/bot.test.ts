@@ -1,4 +1,4 @@
-import { assertEquals, assertMatch } from "jsr:@std/assert";
+import { assertEquals, assertMatch, assertRejects } from "jsr:@std/assert";
 import {
     DEFAULT_RISK_CONFIG,
     type DetectedTrade,
@@ -7,13 +7,14 @@ import {
     type RiskConfig,
     type TargetTrader,
 } from "@lotso-trading/shared";
+import { OrderPostStatus, OrderSide, OrderType } from "@polymarket/client";
 import axios from "axios";
 import { CalculatePositionSizeUseCase } from "../src/application/use-cases/calculate-size.use-case.ts";
 import { EvaluateTradeUseCase } from "../src/application/use-cases/evaluate-trade.use-case.ts";
 import { HandleExitUseCase } from "../src/application/use-cases/handle-exit.use-case.ts";
 import { ReplicateTradeUseCase } from "../src/application/use-cases/replicate-trade.use-case.ts";
 import type { IApiClientPort } from "../src/domain/ports/api-client.port.ts";
-import type { IExecutorPort } from "../src/domain/ports/executor.port.ts";
+import type { ExecutionOptions, IExecutorPort } from "../src/domain/ports/executor.port.ts";
 import type { INotifierPort } from "../src/domain/ports/notifier.port.ts";
 import { ApiBackendClientAdapter } from "../src/infrastructure/adapters/api-backend-client.adapter.ts";
 import { ApiWebSocketClientAdapter } from "../src/infrastructure/adapters/api-websocket-client.adapter.ts";
@@ -1700,4 +1701,355 @@ Deno.test("BotRunner version helpers - lit les versions bot et shared avec build
     const { readBotVersion, readSharedVersion } = await import("../src/interfaces/bot-runner.ts");
     assertMatch(readBotVersion(), /^\d+\.\d+\.\d+ \(build #\d+\)$/);
     assertMatch(readSharedVersion(), /^\d+\.\d+\.\d+ \(build #\d+\)$/);
+});
+
+Deno.test("PolymarketClobAdapter - lit solde pUSD, exécute BUY/SELL en FAK avec bornes et rejette 0-fill", async () => {
+    const capturedOrders: unknown[] = [];
+    const mockClient = {
+        account: {
+            signer: "0x0553E3e4cc3a66077F251A23A8742aE9231ae12B",
+            wallet: "0x389baa41824c3d49e9dc9318c16461169a1f9cb9",
+            walletType: 3,
+        },
+        fetchPrice: () => Promise.resolve("0.51"),
+        placeMarketOrder: (req: unknown) => {
+            capturedOrders.push(req);
+            const r = req as { side: string; assetId: string };
+            if (r.assetId === "token_unmatched_1234567890") {
+                return Promise.resolve({
+                    ok: true as const,
+                    orderId: "ord_unmatched" as never,
+                    status: OrderPostStatus.LIVE,
+                    makingAmount: "0" as never,
+                    takingAmount: "0" as never,
+                    transactionsHashes: [],
+                    tradeIds: [],
+                });
+            }
+            if (r.side === OrderSide.BUY) {
+                return Promise.resolve({
+                    ok: true as const,
+                    orderId: "ord_buy_1" as never,
+                    status: OrderPostStatus.MATCHED,
+                    makingAmount: "10.00" as never,
+                    takingAmount: "20.0" as never,
+                    transactionsHashes: [`0x${"a".repeat(64)}` as never],
+                    tradeIds: ["t1"],
+                });
+            }
+            return Promise.resolve({
+                ok: true as const,
+                orderId: "ord_sell_1" as never,
+                status: OrderPostStatus.MATCHED,
+                makingAmount: "19.95" as never,
+                takingAmount: "10.97" as never,
+                transactionsHashes: [`0x${"b".repeat(64)}` as never],
+                tradeIds: ["t2"],
+            });
+        },
+    };
+
+    const adapter = new PolymarketClobAdapter(
+        "https://clob.polymarket.com",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        1,
+        undefined,
+        undefined,
+        undefined,
+        {
+            clientFactory: () => Promise.resolve(mockClient),
+            balanceFetcher: (_client, req) => {
+                if (req.assetId) {
+                    // Solde on-chain légèrement inférieur après frais (19.9512 shares)
+                    return Promise.resolve({
+                        balance: "19951200",
+                        allowances: {},
+                    });
+                }
+                return Promise.resolve({
+                    balance: "150000000",
+                    allowances: {
+                        "0xE111180000d2663C0091e4f400237545B87B996B": 1000000000000n,
+                    },
+                });
+            },
+        }
+    );
+
+    // 1. Solde pUSD lu en base 1e6
+    const cash = await adapter.getAvailableBalanceUsdc();
+    assertEquals(cash, 150);
+
+    // 2. BUY en FAK avec maxPrice = 0.50 * 1.03 = 0.515
+    const buySignal: DetectedTrade = {
+        id: "det_fak_buy",
+        targetAddress: "0x1111111111111111111111111111111111111111",
+        marketSlug: "slug-fak",
+        marketQuestion: "Will FAK work?",
+        conditionId: "0xcond_fak",
+        assetAddress: "123456789012345678901234567890",
+        outcomeIndex: 0,
+        outcomeLabel: "Yes",
+        side: "BUY",
+        price: 0.5,
+        sizeShares: 100,
+        sizeUsdc: 50,
+        detectedAt: Date.now(),
+        source: "POLYMARKET_API",
+    };
+    const buyResult = await adapter.executeBuy(buySignal, 10, {
+        maxSlippagePercent: 3,
+        targetPrice: 0.5,
+        orderType: "FAK",
+    });
+    assertEquals(buyResult.status, "FILLED");
+    assertEquals(buyResult.isDryRun, false);
+    assertEquals(buyResult.shares, 20);
+    assertEquals(buyResult.costUsdc, 10);
+    assertEquals(buyResult.executedPrice, 0.5);
+    assertEquals(buyResult.transactionHash, `0x${"a".repeat(64)}`);
+
+    const reqBuy = capturedOrders[0] as Record<string, unknown>;
+    assertEquals(reqBuy.orderType, OrderType.FAK);
+    assertEquals(reqBuy.maxPrice, 0.515);
+    assertEquals(reqBuy.amount, 10);
+    assertEquals(reqBuy.maxSpend, 10);
+
+    // 3. Rejet 0-fill sur FAK non matched
+    await assertRejects(
+        () =>
+            adapter.executeBuy({ ...buySignal, assetAddress: "token_unmatched_1234567890" }, 10, {
+                maxSlippagePercent: 3,
+                targetPrice: 0.5,
+                orderType: "FAK",
+            }),
+        Error,
+        "CLOB_REJECTION"
+    );
+
+    // 4. SELL en FAK avec clamp sur solde on-chain (20 demandé -> 19.9512 réel) et minPrice
+    const openPos: OpenPosition = {
+        id: "pos_1",
+        conditionId: "0xcond_fak",
+        assetAddress: "123456789012345678901234567890",
+        marketSlug: "slug-fak",
+        marketQuestion: "Will FAK work?",
+        outcomeLabel: "Yes",
+        status: "OPEN",
+        totalShares: 20,
+        avgEntryPrice: 0.5,
+        totalInvestedUsdc: 10,
+        currentMarketPrice: 0.55,
+        currentMarketValueUsdc: 11,
+        unrealizedPnlUsdc: 1,
+        unrealizedPnlPercent: 10,
+        targetAddress: "0x1111111111111111111111111111111111111111",
+        openedAt: Date.now() - 1000,
+        updatedAt: Date.now(),
+        isDryRun: false,
+    };
+    const sellResult = await adapter.executeSell(
+        openPos,
+        20,
+        0.55,
+        "0x1111111111111111111111111111111111111111",
+        { maxSlippagePercent: 3, targetPrice: 0.55, orderType: "FAK" }
+    );
+    assertEquals(sellResult.shares, 19.95);
+    assertEquals(sellResult.costUsdc, 10.97);
+    const reqSell = capturedOrders[2] as Record<string, unknown>;
+    assertEquals(reqSell.orderType, OrderType.FAK);
+    assertEquals(reqSell.shares, 19.9512);
+    assertEquals(reqSell.minPrice, 0.5335);
+});
+
+Deno.test("ReplicateTradeUseCase - anti-doublon DB Live, options FAK et capture CLOB_REJECTION", async () => {
+    let executedBuys = 0;
+    let capturedOptions: ExecutionOptions | undefined;
+    let shouldRejectLiquidity = false;
+    let alreadyInDb = true;
+    const recordedTrades: ExecutedTrade[] = [];
+
+    const apiClient: IApiClientPort = {
+        getActiveTargets: () => Promise.resolve([]),
+        getBotConfig: () =>
+            Promise.resolve({
+                ...DEFAULT_RISK_CONFIG,
+                dryRun: false,
+                isBotRunning: true,
+                balancePercentPerTrade: 0.08,
+                minTradeSizeUsdc: 5,
+                maxCapPerTradeUsdc: 20,
+                maxSlippagePercent: 3,
+                minCashReserveUsdc: 10,
+            }),
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: () => Promise.resolve([]),
+        getMetrics: () =>
+            Promise.resolve({
+                realizedPnlUsdc: 0,
+                dailyRealizedPnlUsdc: 0,
+                peakRealizedPnlUsdc: 0,
+                availableCashUsdc: 150,
+                initialCapitalUsdc: 150,
+            }),
+        hasExecutedTrade: () => Promise.resolve(alreadyInDb),
+        recordTrade: (t) => {
+            recordedTrades.push(t);
+            return Promise.resolve(t);
+        },
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+
+    const executor: IExecutorPort = {
+        getAvailableBalanceUsdc: () => Promise.resolve(150),
+        getCurrentBestPrice: () => Promise.resolve(0.51),
+        executeBuy: (trade, sizeUsdc, options) => {
+            executedBuys++;
+            capturedOptions = options;
+            if (shouldRejectLiquidity) {
+                return Promise.reject(
+                    new Error("CLOB_REJECTION (Ordre FAK non exécuté - liquidité insuffisante)")
+                );
+            }
+            return Promise.resolve({
+                id: `buy_${trade.id}`,
+                detectedTradeId: trade.id,
+                targetAddress: trade.targetAddress,
+                conditionId: trade.conditionId,
+                assetAddress: trade.assetAddress,
+                side: "BUY",
+                targetPrice: trade.price,
+                executedPrice: 0.51,
+                slippagePercent: 2,
+                shares: sizeUsdc / 0.51,
+                costUsdc: sizeUsdc,
+                status: "FILLED",
+                isDryRun: false,
+                executedAt: Date.now(),
+            });
+        },
+        executeSell: () => Promise.reject(new Error("Ne doit pas vendre")),
+    };
+
+    const notifier: INotifierPort = {
+        sendBuyAlert: () => Promise.resolve(),
+        sendSellAlert: () => Promise.resolve(),
+        sendRejectionAlert: () => Promise.resolve(),
+        sendErrorAlert: () => Promise.resolve(),
+    };
+
+    const useCase = new ReplicateTradeUseCase(apiClient, executor, notifier);
+    const target: TargetTrader = {
+        id: "target_live_1",
+        address: "0x1111111111111111111111111111111111111111",
+        alias: "WhaleLive",
+        enabled: true,
+        weightMultiplier: 1.0,
+        stats: {
+            totalCopiedTrades: 0,
+            totalCopiedVolumeUsdc: 0,
+            realizedPnlUsdc: 0,
+            winRatePercent: 0,
+        },
+        createdAt: Date.now() - 10000,
+        updatedAt: Date.now(),
+    };
+    const signal: DetectedTrade = {
+        id: "det_live_1",
+        targetAddress: target.address,
+        marketSlug: "live-market",
+        marketQuestion: "Live market?",
+        conditionId: "0xcond_live_1",
+        assetAddress: "999999999999999999999999999999",
+        outcomeIndex: 0,
+        outcomeLabel: "Yes",
+        side: "BUY",
+        price: 0.5,
+        sizeShares: 200,
+        sizeUsdc: 100,
+        detectedAt: Date.now(),
+        source: "POLYMARKET_API",
+    };
+
+    // 1. Déjà présent en DB -> bloqué avant même executeBuy
+    const skippedDup = await useCase.execute(signal, target);
+    assertEquals(skippedDup, null);
+    assertEquals(executedBuys, 0);
+
+    // 2. Absent en DB -> passe FAK + slippage 3%
+    alreadyInDb = false;
+    const filled = await useCase.execute(signal, target);
+    assertEquals(executedBuys, 1);
+    assertEquals(filled?.status, "FILLED");
+    assertEquals(capturedOptions?.orderType, "FAK");
+    assertEquals(capturedOptions?.maxSlippagePercent, 3);
+    assertEquals(capturedOptions?.targetPrice, 0.5);
+
+    // 3. Rejet CLOB_REJECTION -> enregistré comme REJECTED sans throw
+    shouldRejectLiquidity = true;
+    const rejected = await useCase.execute(
+        { ...signal, id: "det_live_2", conditionId: "0xcond_live_2" },
+        target
+    );
+    assertEquals(rejected, null);
+    assertEquals(recordedTrades[1]?.status, "REJECTED");
+    assertMatch(recordedTrades[1]?.rejectionReason ?? "", /CLOB_REJECTION/);
+});
+
+Deno.test("PolymarketApiTrackerAdapter - démarre par défaut à now (lookbackMs = 0) pour éviter de rejouer le passé", async () => {
+    const adapter = new PolymarketApiTrackerAdapter("https://data-api.polymarket.com", 60_000);
+    const detected: DetectedTrade[] = [];
+    const target: TargetTrader = {
+        id: "target_nolookback",
+        address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        alias: "NoLookback",
+        enabled: true,
+        weightMultiplier: 1.0,
+        stats: {
+            totalCopiedTrades: 0,
+            totalCopiedVolumeUsdc: 0,
+            realizedPnlUsdc: 0,
+            winRatePercent: 0,
+        },
+        createdAt: Date.now() - 100000,
+        updatedAt: Date.now(),
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const originalGet = axios.get;
+    axios.get = (() =>
+        Promise.resolve({
+            data: [
+                {
+                    id: "old_20s_ago",
+                    timestamp: nowSec - 20,
+                    side: "BUY",
+                    price: 0.5,
+                    size: 20,
+                    conditionId: "0xold",
+                },
+                {
+                    id: "fresh_future",
+                    timestamp: nowSec + 5,
+                    side: "BUY",
+                    price: 0.5,
+                    size: 20,
+                    conditionId: "0xfresh",
+                },
+            ],
+        })) as typeof axios.get;
+
+    try {
+        await adapter.start([target], (t) => {
+            detected.push(t);
+            return Promise.resolve();
+        });
+        assertEquals(detected.length, 1);
+        assertEquals(detected[0]?.conditionId, "0xfresh");
+    } finally {
+        await adapter.stop();
+        axios.get = originalGet;
+    }
 });

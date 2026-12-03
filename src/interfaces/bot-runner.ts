@@ -8,6 +8,7 @@ import { AutoRedeemUseCase } from "../application/use-cases/auto-redeem.use-case
 import { ReplicateTradeUseCase } from "../application/use-cases/replicate-trade.use-case.ts";
 import { SettlePositionsUseCase } from "../application/use-cases/settle-positions.use-case.ts";
 import { type BotRuntimeConfig, loadBotConfig } from "../config/bot.config.ts";
+import type { IExecutorPort } from "../domain/ports/executor.port.ts";
 import { ApiBackendClientAdapter } from "../infrastructure/adapters/api-backend-client.adapter.ts";
 import { ApiWebSocketClientAdapter } from "../infrastructure/adapters/api-websocket-client.adapter.ts";
 import { DiscordWebhookAdapter } from "../infrastructure/adapters/discord-webhook.adapter.ts";
@@ -83,7 +84,6 @@ export class BotRunner {
         this.isRunning = true;
 
         const apiClient = new ApiBackendClientAdapter(this.config.apiInternalUrl);
-        await apiClient.sendHeartbeat(botVersion, this.config.dryRun);
         const notifier = new DiscordWebhookAdapter({
             buyWebhookUrl: this.config.discordBuyWebhookUrl,
             sellWebhookUrl: this.config.discordSellWebhookUrl,
@@ -91,29 +91,8 @@ export class BotRunner {
             autoRedeemWebhookUrl: this.config.discordAutoRedeemWebhookUrl,
         });
 
-        // Connexion WebSocket persistante à l'API pour les événements temps réel & présence
-        this.wsClient = new ApiWebSocketClientAdapter(
-            this.config.apiWsUrl,
-            botVersion,
-            this.config.dryRun
-        );
-
-        // Resynchronisation des cibles + heartbeat à chaque connexion/reconnexion WebSocket
-        this.wsClient.onConnect(async () => {
-            await apiClient.sendHeartbeat(botVersion, this.config.dryRun);
-            await this.syncTargets(apiClient);
-        });
-
-        // Réaction instantanée (0 ms) dès qu'une cible est créée, modifiée ou supprimée
-        this.wsClient.onTargetChange(async () => {
-            console.log(
-                "[BotRunner] Notification WebSocket de changement de cibles, mise à jour..."
-            );
-            await this.syncTargets(apiClient);
-        });
-
         // Sélection de l'exécuteur selon le mode configuré
-        const executor = this.config.dryRun
+        const executor: IExecutorPort = this.config.dryRun
             ? new DryRunExecutorAdapter(
                   this.config.polymarketClobApiUrl,
                   this.config.defaultSimulatedBalanceUsdc,
@@ -131,6 +110,55 @@ export class BotRunner {
                   this.config.polymarketRelayerUrl,
                   this.config.polygonRpcUrl
               );
+
+        const syncLiveHeartbeat = async (): Promise<void> => {
+            let liveBalanceUsdc: number | undefined;
+            if (!this.config.dryRun) {
+                try {
+                    liveBalanceUsdc = await executor.getAvailableBalanceUsdc();
+                } catch (err: unknown) {
+                    console.warn(
+                        "[BotRunner] Impossible de synchroniser le solde pUSD Live:",
+                        err instanceof Error ? err.message : String(err)
+                    );
+                }
+            }
+            await apiClient.sendHeartbeat(botVersion, this.config.dryRun, liveBalanceUsdc);
+        };
+
+        if (!this.config.dryRun && this.config.autoSetupApprovals && executor.ensureApprovals) {
+            try {
+                await executor.ensureApprovals();
+            } catch (err: unknown) {
+                console.warn(
+                    "[BotRunner] Échec non bloquant lors de setupTradingApprovals():",
+                    err instanceof Error ? err.message : String(err)
+                );
+            }
+        }
+
+        await syncLiveHeartbeat();
+
+        // Connexion WebSocket persistante à l'API pour les événements temps réel & présence
+        this.wsClient = new ApiWebSocketClientAdapter(
+            this.config.apiWsUrl,
+            botVersion,
+            this.config.dryRun
+        );
+
+        // Resynchronisation des cibles + heartbeat à chaque connexion/reconnexion WebSocket
+        this.wsClient.onConnect(async () => {
+            await syncLiveHeartbeat();
+            await this.syncTargets(apiClient);
+        });
+
+        // Réaction instantanée (0 ms) dès qu'une cible est créée, modifiée ou supprimée
+        this.wsClient.onTargetChange(async () => {
+            console.log(
+                "[BotRunner] Notification WebSocket de changement de cibles, mise à jour..."
+            );
+            await this.syncTargets(apiClient);
+        });
 
         const replicateUseCase = new ReplicateTradeUseCase(apiClient, executor, notifier);
         const autoRedeemUseCase = new AutoRedeemUseCase(
@@ -177,6 +205,9 @@ export class BotRunner {
                 if (cfg.autoRedeemEnabled) {
                     await autoRedeemUseCase.redeemAllPending();
                 }
+                if (!this.config.dryRun) {
+                    await syncLiveHeartbeat();
+                }
             } catch (err: unknown) {
                 console.warn("[BotRunner] Erreur lors de la réconciliation Auto-Redeem:", err);
             }
@@ -216,7 +247,10 @@ export class BotRunner {
             );
 
             try {
-                await replicateUseCase.execute(trade, target);
+                const executed = await replicateUseCase.execute(trade, target);
+                if (executed && !this.config.dryRun) {
+                    await syncLiveHeartbeat();
+                }
             } catch (err: unknown) {
                 console.error(`[Signal] Erreur critique lors de la réplication:`, err);
                 await notifier.sendErrorAlert(

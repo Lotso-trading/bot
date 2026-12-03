@@ -111,7 +111,12 @@ export class ReplicateTradeUseCase {
                 exitDecision.position,
                 exitDecision.sharesToSell,
                 currentPrice,
-                target.address
+                target.address,
+                {
+                    maxSlippagePercent: config.maxSlippagePercent,
+                    targetPrice: currentPrice,
+                    orderType: "FAK",
+                }
             );
             const executed: ExecutedTrade = {
                 ...executedRaw,
@@ -269,12 +274,45 @@ export class ReplicateTradeUseCase {
             return null;
         }
 
+        if (!config.dryRun && this.apiClient.hasExecutedTrade) {
+            const alreadyExecuted = await this.apiClient.hasExecutedTrade(
+                trade.id,
+                trade.transactionHash
+            );
+            if (alreadyExecuted) {
+                console.log(
+                    `[ReplicateTrade] Anti-doublon DB : trade ${trade.id} déjà exécuté, achat ignoré pour ${target.alias}.`
+                );
+                return null;
+            }
+        }
+
         const allocatedSizeUsdc = simulation.finalOrderUsdc;
         console.log(
             `[ReplicateTrade] Exécution ACHAT pour ${target.alias} sur ${trade.marketQuestion} (${allocatedSizeUsdc.toFixed(2)} USDC)`
         );
 
-        const executedRaw = await this.executor.executeBuy(trade, allocatedSizeUsdc);
+        let executedRaw: ExecutedTrade;
+        try {
+            executedRaw = await this.executor.executeBuy(trade, allocatedSizeUsdc, {
+                maxSlippagePercent: config.maxSlippagePercent,
+                targetPrice: trade.price,
+                orderType: "FAK",
+            });
+        } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.startsWith("CLOB_REJECTION")) {
+                await this.handleRejection(
+                    trade,
+                    target,
+                    msg,
+                    config.dryRun,
+                    buildIntendedSnapshot(currentPrice ?? trade.price)
+                );
+                return null;
+            }
+            throw err;
+        }
         const executed: ExecutedTrade = {
             ...executedRaw,
             whaleShares: executedRaw.whaleShares ?? trade.sizeShares,
@@ -306,15 +344,17 @@ export class ReplicateTradeUseCase {
         botRemainingCash: number;
         sanctuarizedProfit: number;
     } {
-        const walletInitialCapital =
-            metrics?.initialCapitalUsdc ?? config.simulatedBalanceUsdc ?? 0;
+        const totalInvested = allPositions.reduce((sum, p) => sum + (p.totalInvestedUsdc || 0), 0);
+        const fallbackCapital = config.dryRun
+            ? (config.simulatedBalanceUsdc ?? 0)
+            : Math.max(0, rawWalletBalance) + totalInvested;
+        const walletInitialCapital = metrics?.initialCapitalUsdc ?? fallbackCapital;
         const realizedPnl = metrics?.realizedPnlUsdc ?? 0;
         const peakRealizedPnl = Math.max(
             0,
             realizedPnl,
             metrics?.peakRealizedPnlUsdc ?? realizedPnl
         );
-        const totalInvested = allPositions.reduce((sum, p) => sum + (p.totalInvestedUsdc || 0), 0);
 
         const breakdown = computeBotBudgetBreakdown({
             dryRun: config.dryRun,

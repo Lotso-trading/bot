@@ -14,7 +14,8 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
 
     constructor(
         private readonly dataApiUrl: string,
-        private readonly intervalMs = 500
+        private readonly intervalMs = 500,
+        private readonly lookbackMs = 0
     ) {}
 
     private targetKey(target: TargetTrader): string {
@@ -22,7 +23,7 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
     }
 
     private syncWatermarks(targets: TargetTrader[]): void {
-        const nowFloor = Date.now() - 60000;
+        const nowFloor = Date.now() - Math.max(0, this.lookbackMs);
         const activeKeys = new Set<string>();
         for (const t of targets) {
             const key = this.targetKey(t);
@@ -109,7 +110,8 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
             if (!rawItems || rawItems.length === 0) return;
 
             const key = this.targetKey(target);
-            const lastChecked = this.lastCheckedByTarget.get(key) ?? Date.now() - 60000;
+            const lastChecked =
+                this.lastCheckedByTarget.get(key) ?? Date.now() - Math.max(0, this.lookbackMs);
             const freshTrades: DetectedTrade[] = [];
             let maxTimestamp = lastChecked;
 

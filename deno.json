@@ -1,15 +1,16 @@
 {
     "name": "@lotso-trading/bot",
     "version": "1.0.0",
-    "build": "1",
+    "build": "9",
     "exports": "./src/main.ts",
     "imports": {
         "@lotso-trading/shared": "../../packages/shared/src/index.ts",
-        "@polymarket/clob-client": "npm:@polymarket/clob-client@^5.8.1",
+        "@polymarket/client": "npm:@polymarket/client@^0.20.1",
+        "@polymarket/client/": "npm:/@polymarket/client@^0.20.1/",
         "ethers": "npm:ethers@^6.17.0",
-        "viem": "npm:viem@^2.58.1",
+        "viem": "npm:viem@^2.58.8",
         "axios": "npm:axios@^1.21.1",
-        "ws": "npm:ws@^8.23.0",
+        "ws": "npm:ws@^8.23.1",
         "zod": "npm:zod@^4.6.7"
     },
     "compilerOptions": {

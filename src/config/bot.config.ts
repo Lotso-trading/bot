@@ -3,6 +3,11 @@ export interface BotRuntimeConfig {
     readonly polymarketFunderAddress?: string;
     readonly polymarketSignatureType: number;
     readonly polymarketRelayerUrl: string;
+    readonly polymarketRelayerApiKey?: string;
+    readonly polymarketRelayerApiKeyAddress?: string;
+    readonly polymarketBuilderApiKey?: string;
+    readonly polymarketBuilderSecret?: string;
+    readonly polymarketBuilderPassphrase?: string;
     readonly polymarketClobApiUrl: string;
     readonly polymarketDataApiUrl: string;
     readonly polygonRpcUrl: string;
@@ -17,6 +22,7 @@ export interface BotRuntimeConfig {
     readonly discordAutoRedeemWebhookUrl?: string;
     readonly discordWebhookUrl?: string;
     readonly dryRun: boolean;
+    readonly autoSetupApprovals: boolean;
     readonly defaultSimulatedBalanceUsdc: number;
     readonly pollingIntervalMs: number;
 }
@@ -28,11 +34,26 @@ export function loadBotConfig(): BotRuntimeConfig {
         polymarketSignatureType: Number(Deno.env.get("POLYMARKET_SIGNATURE_TYPE")) || 0,
         polymarketRelayerUrl:
             Deno.env.get("POLYMARKET_RELAYER_URL") || "https://relayer-v2.polymarket.com",
+        polymarketRelayerApiKey: Deno.env.get("POLYMARKET_RELAYER_API_KEY")?.trim() || undefined,
+        polymarketRelayerApiKeyAddress:
+            Deno.env.get("POLYMARKET_RELAYER_API_KEY_ADDRESS")?.trim() || undefined,
+        polymarketBuilderApiKey:
+            Deno.env.get("POLYMARKET_BUILDER_API_KEY")?.trim() ||
+            Deno.env.get("POLY_BUILDER_API_KEY")?.trim() ||
+            undefined,
+        polymarketBuilderSecret:
+            Deno.env.get("POLYMARKET_BUILDER_SECRET")?.trim() ||
+            Deno.env.get("POLY_BUILDER_SECRET")?.trim() ||
+            undefined,
+        polymarketBuilderPassphrase:
+            Deno.env.get("POLYMARKET_BUILDER_PASSPHRASE")?.trim() ||
+            Deno.env.get("POLY_BUILDER_PASSPHRASE")?.trim() ||
+            undefined,
         polymarketClobApiUrl:
             Deno.env.get("POLYMARKET_CLOB_API_URL") || "https://clob.polymarket.com",
         polymarketDataApiUrl:
             Deno.env.get("POLYMARKET_DATA_API_URL") || "https://data-api.polymarket.com",
-        polygonRpcUrl: Deno.env.get("POLYGON_RPC_URL") || "https://polygon-rpc.com",
+        polygonRpcUrl: Deno.env.get("POLYGON_RPC_URL") || "https://polygon-bor-rpc.publicnode.com",
         polygonWsRpcUrl: Deno.env.get("POLYGON_WS_RPC_URL") || "",
         ctfExchangeAddress:
             Deno.env.get("CTF_EXCHANGE_ADDRESS") || "0xE111180000d2663C0091e4f400237545B87B996B",
@@ -68,6 +89,7 @@ export function loadBotConfig(): BotRuntimeConfig {
             undefined,
         discordWebhookUrl: Deno.env.get("DISCORD_WEBHOOK_URL") || undefined,
         dryRun: Deno.env.get("DRY_RUN") !== "false",
+        autoSetupApprovals: Deno.env.get("AUTO_SETUP_APPROVALS") !== "false",
         defaultSimulatedBalanceUsdc: Number(Deno.env.get("SIMULATED_BALANCE_USDC")) || 1000.0,
         pollingIntervalMs: Number(Deno.env.get("POLLING_INTERVAL_MS")) || 500,
     };

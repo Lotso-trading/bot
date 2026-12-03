@@ -60,11 +60,22 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         };
     }
 
-    async sendHeartbeat(version?: string, dryRun?: boolean): Promise<void> {
+    async sendHeartbeat(
+        version?: string,
+        dryRun?: boolean,
+        liveBalanceUsdc?: number
+    ): Promise<void> {
         try {
-            const payload: { version?: string; dryRun?: boolean } = {};
+            const payload: { version?: string; dryRun?: boolean; liveBalanceUsdc?: number } = {};
             if (version) payload.version = version;
             if (typeof dryRun === "boolean") payload.dryRun = dryRun;
+            if (
+                typeof liveBalanceUsdc === "number" &&
+                Number.isFinite(liveBalanceUsdc) &&
+                liveBalanceUsdc >= 0
+            ) {
+                payload.liveBalanceUsdc = liveBalanceUsdc;
+            }
             await axios.post(`${this.baseUrl}/api/config/heartbeat`, payload, {
                 timeout: 3000,
             });
@@ -132,6 +143,29 @@ export class ApiBackendClientAdapter implements IApiClientPort {
             return null;
         } catch (_err: unknown) {
             return null;
+        }
+    }
+
+    async hasExecutedTrade(detectedTradeId: string, transactionHash?: string): Promise<boolean> {
+        try {
+            const res = await axios.get<{ success: boolean; data?: { exists?: boolean } }>(
+                `${this.baseUrl}/api/trades/exists`,
+                {
+                    params: {
+                        detectedTradeId,
+                        ...(transactionHash ? { transactionHash } : {}),
+                        isDryRun: "false",
+                    },
+                    timeout: 4000,
+                }
+            );
+            return Boolean(res.data?.data?.exists);
+        } catch (err: unknown) {
+            console.warn(
+                "[ApiClient] Impossible de vérifier l'idempotence anti-doublon:",
+                err instanceof Error ? err.message : String(err)
+            );
+            return false;
         }
     }
 

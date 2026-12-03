@@ -23,6 +23,7 @@ export interface IApiClientPort {
         totalSettledPayoutUsdc?: number;
     } | null>;
     recordTrade(trade: ExecutedTrade): Promise<ExecutedTrade>;
+    hasExecutedTrade?(detectedTradeId: string, transactionHash?: string): Promise<boolean>;
     recordWhaleTrade?(trade: WhaleTradeRecord): Promise<WhaleTradeRecord | null>;
     getUnresolvedWhaleTradeMarkets?(limit?: number): Promise<UnresolvedWhaleTradeMarket[]>;
     syncWhaleTradeResolutions?(
@@ -34,6 +35,6 @@ export interface IApiClientPort {
         txHash: string
     ): Promise<OpenPosition | null | undefined>;
     closePosition?(conditionId: string, payload: ClosePositionInput): Promise<OpenPosition | null>;
-    sendHeartbeat(version?: string, dryRun?: boolean): Promise<void>;
+    sendHeartbeat(version?: string, dryRun?: boolean, liveBalanceUsdc?: number): Promise<void>;
     sendShutdown(): Promise<void>;
 }
