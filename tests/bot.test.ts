@@ -8,7 +8,6 @@ import {
     type TargetTrader,
 } from "@lotso-trading/shared";
 import { OrderPostStatus, OrderSide, OrderType } from "@polymarket/client";
-import axios from "axios";
 import { CalculatePositionSizeUseCase } from "../src/application/use-cases/calculate-size.use-case.ts";
 import { EvaluateTradeUseCase } from "../src/application/use-cases/evaluate-trade.use-case.ts";
 import { HandleExitUseCase } from "../src/application/use-cases/handle-exit.use-case.ts";
@@ -476,16 +475,20 @@ Deno.test("PolymarketApiTrackerAdapter - isole le curseur par cible et conserve 
         updatedAt: Date.now(),
     });
 
-    const origGet = axios.get;
+    const origFetch = globalThis.fetch;
     try {
-        (axios as unknown as { get: typeof axios.get }).get = (async (
-            _url: string,
-            cfg?: { params?: { user?: string } }
-        ) => {
-            if (cfg?.params?.user === addrA) {
+        globalThis.fetch = (async (input: string | URL | Request) => {
+            const rawUrl =
+                typeof input === "string"
+                    ? input
+                    : input instanceof URL
+                      ? input.toString()
+                      : input.url;
+            const user = new URL(rawUrl).searchParams.get("user");
+            if (user === addrA) {
                 // Retournés du plus récent au plus ancien : 2 trades dans le même tick
-                return {
-                    data: {
+                return new Response(
+                    JSON.stringify({
                         data: [
                             {
                                 id: "a-new",
@@ -506,12 +509,13 @@ Deno.test("PolymarketApiTrackerAdapter - isole le curseur par cible et conserve 
                                 transaction_hash: "0xtxA1",
                             },
                         ],
-                    },
-                };
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } }
+                );
             }
             // Cible B a un trade à nowSec + 10 (antérieur au curseur de A : ne doit PAS être sauté)
-            return {
-                data: {
+            return new Response(
+                JSON.stringify({
                     data: [
                         {
                             id: "b-1",
@@ -523,9 +527,10 @@ Deno.test("PolymarketApiTrackerAdapter - isole le curseur par cible et conserve 
                             transaction_hash: "0xtxB1",
                         },
                     ],
-                },
-            };
-        }) as unknown as typeof axios.get;
+                }),
+                { status: 200, headers: { "content-type": "application/json" } }
+            );
+        }) as typeof globalThis.fetch;
 
         const tracker = new PolymarketApiTrackerAdapter("https://data-api.polymarket.com", 60_000);
         const received: string[] = [];
@@ -544,23 +549,24 @@ Deno.test("PolymarketApiTrackerAdapter - isole le curseur par cible et conserve 
         // Ordre chronologique pour A (a-old puis a-new) + trade de B bien reçu
         assertEquals(received, ["det_a-old", "det_a-new", "det_b-1"]);
     } finally {
-        (axios as unknown as { get: typeof axios.get }).get = origGet;
+        globalThis.fetch = origFetch;
     }
 });
 
 Deno.test("ApiBackendClientAdapter - conserve les cibles en cache lors d'une erreur API transitoire", async () => {
-    const origGet = axios.get;
+    const origFetch = globalThis.fetch;
     let shouldFail = false;
     try {
-        (axios as unknown as { get: typeof axios.get }).get = (async () => {
+        globalThis.fetch = (async () => {
             if (shouldFail) throw new Error("ECONNREFUSED");
-            return {
-                data: {
+            return new Response(
+                JSON.stringify({
                     success: true,
                     data: [{ id: "t1", address: "0x1", alias: "RN1", enabled: true }],
-                },
-            };
-        }) as unknown as typeof axios.get;
+                }),
+                { status: 200, headers: { "content-type": "application/json" } }
+            );
+        }) as typeof globalThis.fetch;
 
         const client = new ApiBackendClientAdapter("http://api:3000");
         const first = await client.getActiveTargets();
@@ -570,7 +576,7 @@ Deno.test("ApiBackendClientAdapter - conserve les cibles en cache lors d'une err
         const fallback = await client.getActiveTargets();
         assertEquals(fallback.length, 1);
     } finally {
-        (axios as unknown as { get: typeof axios.get }).get = origGet;
+        globalThis.fetch = origFetch;
     }
 });
 
@@ -678,15 +684,18 @@ Deno.test("PolymarketApiTrackerAdapter - filtre REDEEM/MERGE/CONVERSION/parlays 
         updatedAt: Date.now(),
     };
 
-    const origGet = axios.get;
+    const origFetch = globalThis.fetch;
     try {
-        (axios as unknown as { get: typeof axios.get }).get = (async (
-            _url: string,
-            cfg?: { params?: Record<string, unknown> }
-        ) => {
-            capturedParams = cfg?.params;
-            return {
-                data: {
+        globalThis.fetch = (async (input: string | URL | Request) => {
+            const rawUrl =
+                typeof input === "string"
+                    ? input
+                    : input instanceof URL
+                      ? input.toString()
+                      : input.url;
+            capturedParams = Object.fromEntries(new URL(rawUrl).searchParams.entries());
+            return new Response(
+                JSON.stringify({
                     data: [
                         // 1. REDEEM -> doit être ignoré
                         {
@@ -743,9 +752,10 @@ Deno.test("PolymarketApiTrackerAdapter - filtre REDEEM/MERGE/CONVERSION/parlays 
                             outcome_index: 1,
                         },
                     ],
-                },
-            };
-        }) as unknown as typeof axios.get;
+                }),
+                { status: 200, headers: { "content-type": "application/json" } }
+            );
+        }) as typeof globalThis.fetch;
 
         const tracker = new PolymarketApiTrackerAdapter("https://data-api.polymarket.com", 60_000);
         const received: DetectedTrade[] = [];
@@ -767,7 +777,7 @@ Deno.test("PolymarketApiTrackerAdapter - filtre REDEEM/MERGE/CONVERSION/parlays 
         assertEquals(received[0]?.assetAddress, expectedTokenId);
         assertEquals(received[0]?.outcomeLabel, "No");
     } finally {
-        (axios as unknown as { get: typeof axios.get }).get = origGet;
+        globalThis.fetch = origFetch;
     }
 });
 
@@ -2018,28 +2028,31 @@ Deno.test("PolymarketApiTrackerAdapter - démarre par défaut à now (lookbackMs
     };
 
     const nowSec = Math.floor(Date.now() / 1000);
-    const originalGet = axios.get;
-    axios.get = (() =>
-        Promise.resolve({
-            data: [
-                {
-                    id: "old_20s_ago",
-                    timestamp: nowSec - 20,
-                    side: "BUY",
-                    price: 0.5,
-                    size: 20,
-                    conditionId: "0xold",
-                },
-                {
-                    id: "fresh_future",
-                    timestamp: nowSec + 5,
-                    side: "BUY",
-                    price: 0.5,
-                    size: 20,
-                    conditionId: "0xfresh",
-                },
-            ],
-        })) as typeof axios.get;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (() =>
+        Promise.resolve(
+            new Response(
+                JSON.stringify([
+                    {
+                        id: "old_20s_ago",
+                        timestamp: nowSec - 20,
+                        side: "BUY",
+                        price: 0.5,
+                        size: 20,
+                        conditionId: "0xold",
+                    },
+                    {
+                        id: "fresh_future",
+                        timestamp: nowSec + 5,
+                        side: "BUY",
+                        price: 0.5,
+                        size: 20,
+                        conditionId: "0xfresh",
+                    },
+                ]),
+                { status: 200, headers: { "content-type": "application/json" } }
+            )
+        )) as typeof globalThis.fetch;
 
     try {
         await adapter.start([target], (t) => {
@@ -2050,33 +2063,32 @@ Deno.test("PolymarketApiTrackerAdapter - démarre par défaut à now (lookbackMs
         assertEquals(detected[0]?.conditionId, "0xfresh");
     } finally {
         await adapter.stop();
-        axios.get = originalGet;
+        globalThis.fetch = origFetch;
     }
 });
 
 Deno.test("ApiBackendClientAdapter & ApiWebSocketClientAdapter - transmettent x-bot-api-key sur HTTP et WebSocket", async () => {
-    const origGet = axios.get;
-    const origPost = axios.post;
+    const origFetch = globalThis.fetch;
     let capturedGetHeader = "";
     let capturedPostHeader = "";
 
     try {
-        (axios as unknown as { get: typeof axios.get }).get = (async (
-            _url: string,
-            config?: { headers?: Record<string, string> }
-        ) => {
-            capturedGetHeader = config?.headers?.["x-bot-api-key"] || "";
-            return { data: { success: true, data: [] } };
-        }) as unknown as typeof axios.get;
-
-        (axios as unknown as { post: typeof axios.post }).post = (async (
-            _url: string,
-            _data?: unknown,
-            config?: { headers?: Record<string, string> }
-        ) => {
-            capturedPostHeader = config?.headers?.["x-bot-api-key"] || "";
-            return { data: { success: true } };
-        }) as unknown as typeof axios.post;
+        globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+            const headers = (init?.headers || {}) as Record<string, string>;
+            const method = (init?.method || "GET").toUpperCase();
+            if (method === "POST") {
+                capturedPostHeader = headers["x-bot-api-key"] || "";
+                return new Response(JSON.stringify({ success: true }), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                });
+            }
+            capturedGetHeader = headers["x-bot-api-key"] || "";
+            return new Response(JSON.stringify({ success: true, data: [] }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            });
+        }) as typeof globalThis.fetch;
 
         const client = new ApiBackendClientAdapter("http://api:3000", "bot-secret-xyz");
         await client.getActiveTargets();
@@ -2084,8 +2096,7 @@ Deno.test("ApiBackendClientAdapter & ApiWebSocketClientAdapter - transmettent x-
         assertEquals(capturedGetHeader, "bot-secret-xyz");
         assertEquals(capturedPostHeader, "bot-secret-xyz");
     } finally {
-        (axios as unknown as { get: typeof axios.get }).get = origGet;
-        (axios as unknown as { post: typeof axios.post }).post = origPost;
+        globalThis.fetch = origFetch;
     }
 
     let capturedWsApiKey = "";

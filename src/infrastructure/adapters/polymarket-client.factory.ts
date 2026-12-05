@@ -12,7 +12,7 @@ import {
 import { builderApiKey } from "@polymarket/client/node";
 import { privateKey } from "@polymarket/client/viem";
 import { http } from "viem";
-import { polygon } from "viem/chains";
+import { polygonChain } from "../../common/polygon-chain.ts";
 
 export interface BalanceAllowanceResult {
     balance: string | bigint | number;
@@ -108,7 +108,7 @@ export async function createPolymarketSecureClient(
 
     const formattedKey = (rawKey.startsWith("0x") ? rawKey : `0x${rawKey}`) as `0x${string}`;
     const signer = privateKey(formattedKey, {
-        chain: polygon,
+        chain: polygonChain,
         transport: http(effectiveRpcUrl),
     });
 

@@ -14,9 +14,8 @@ import { ApiWebSocketClientAdapter } from "../infrastructure/adapters/api-websoc
 import { DiscordWebhookAdapter } from "../infrastructure/adapters/discord-webhook.adapter.ts";
 import { DryRunExecutorAdapter } from "../infrastructure/adapters/dry-run-executor.adapter.ts";
 import { HybridTrackerAdapter } from "../infrastructure/adapters/hybrid-tracker.adapter.ts";
-import { PolygonRpcTrackerAdapter } from "../infrastructure/adapters/polygon-rpc-tracker.adapter.ts";
+import type { PolygonRpcTrackerAdapter } from "../infrastructure/adapters/polygon-rpc-tracker.adapter.ts";
 import { PolymarketApiTrackerAdapter } from "../infrastructure/adapters/polymarket-api-tracker.adapter.ts";
-import { PolymarketClobAdapter } from "../infrastructure/adapters/polymarket-clob.adapter.ts";
 
 function readVersionFromJson(fileUrl: URL, fallback: string): string {
     try {
@@ -107,25 +106,31 @@ export class BotRunner {
             autoRedeemWebhookUrl: this.config.discordAutoRedeemWebhookUrl,
         });
 
-        // Sélection de l'exécuteur selon le mode configuré
-        const executor: IExecutorPort = this.config.dryRun
-            ? new DryRunExecutorAdapter(
-                  this.config.polymarketClobApiUrl,
-                  this.config.defaultSimulatedBalanceUsdc,
-                  () => apiClient.getAllOpenPositions(),
-                  async () => {
-                      const m = await apiClient.getMetrics();
-                      return m?.availableCashUsdc;
-                  }
-              )
-            : new PolymarketClobAdapter(
-                  this.config.polymarketClobApiUrl,
-                  this.config.polymarketPrivateKey,
-                  this.config.polymarketSignatureType,
-                  this.config.polymarketFunderAddress,
-                  this.config.polymarketRelayerUrl,
-                  this.config.polygonRpcUrl
-              );
+        // Sélection paresseuse de l'exécuteur selon le mode configuré (évite de charger @polymarket/client + viem en DRY_RUN)
+        let executor: IExecutorPort;
+        if (this.config.dryRun) {
+            executor = new DryRunExecutorAdapter(
+                this.config.polymarketClobApiUrl,
+                this.config.defaultSimulatedBalanceUsdc,
+                () => apiClient.getAllOpenPositions(),
+                async () => {
+                    const m = await apiClient.getMetrics();
+                    return m?.availableCashUsdc;
+                }
+            );
+        } else {
+            const { PolymarketClobAdapter } = await import(
+                "../infrastructure/adapters/polymarket-clob.adapter.ts"
+            );
+            executor = new PolymarketClobAdapter(
+                this.config.polymarketClobApiUrl,
+                this.config.polymarketPrivateKey,
+                this.config.polymarketSignatureType,
+                this.config.polymarketFunderAddress,
+                this.config.polymarketRelayerUrl,
+                this.config.polygonRpcUrl
+            );
+        }
 
         const syncLiveHeartbeat = async (forceRefresh = false): Promise<void> => {
             let liveBalanceUsdc: number | undefined;
@@ -281,13 +286,17 @@ export class BotRunner {
             this.config.polymarketDataApiUrl,
             this.config.pollingIntervalMs
         );
-        const polygonTracker = this.config.enablePolygonRpcTracker
-            ? new PolygonRpcTrackerAdapter(
-                  this.config.polygonRpcUrl,
-                  this.config.ctfExchangeAddress,
-                  this.config.polygonWsRpcUrl
-              )
-            : null;
+        let polygonTracker: PolygonRpcTrackerAdapter | null = null;
+        if (this.config.enablePolygonRpcTracker) {
+            const { PolygonRpcTrackerAdapter } = await import(
+                "../infrastructure/adapters/polygon-rpc-tracker.adapter.ts"
+            );
+            polygonTracker = new PolygonRpcTrackerAdapter(
+                this.config.polygonRpcUrl,
+                this.config.ctfExchangeAddress,
+                this.config.polygonWsRpcUrl
+            );
+        }
 
         this.tracker = new HybridTrackerAdapter(apiTracker, polygonTracker);
 

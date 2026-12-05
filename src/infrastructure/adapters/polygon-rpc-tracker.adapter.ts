@@ -1,6 +1,6 @@
 import type { TargetTrader } from "@lotso-trading/shared";
 import { createPublicClient, http, type Log, type PublicClient, webSocket } from "viem";
-import { polygon } from "viem/chains";
+import { polygonChain } from "../../common/polygon-chain.ts";
 import type { ITrackerPort, OnTradeCallback } from "../../domain/ports/tracker.port.ts";
 
 interface RawRpcLog {
@@ -41,7 +41,7 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
             const transport =
                 useWebSocket && this.wsRpcUrl ? webSocket(this.wsRpcUrl) : http(this.rpcUrl);
             this.client = createPublicClient({
-                chain: polygon,
+                chain: polygonChain,
                 transport,
             });
 

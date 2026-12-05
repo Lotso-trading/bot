@@ -3,8 +3,8 @@ import {
     PolymarketRawActivityTradeSchema,
     type TargetTrader,
 } from "@lotso-trading/shared";
-import axios from "axios";
 import { mapWithConcurrency } from "../../common/async-pool.ts";
+import { fetchJson } from "../../common/http-client.ts";
 import type { ITrackerPort, OnTradeCallback } from "../../domain/ports/tracker.port.ts";
 
 interface TargetPollResult {
@@ -109,19 +109,22 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
                 ? this.dataApiUrl
                 : `${this.dataApiUrl.replace(/\/$/, "")}/v2`;
 
-            const res = await axios.get<{ data?: unknown[] } | unknown[]>(`${baseUrl}/activity`, {
-                params: {
-                    user: address,
-                    limit: 10,
-                    type: "TRADE",
-                },
-                timeout: 4000,
-            });
+            const payload = await fetchJson<{ data?: unknown[] } | unknown[]>(
+                `${baseUrl}/activity`,
+                {
+                    params: {
+                        user: address,
+                        limit: 10,
+                        type: "TRADE",
+                    },
+                    timeoutMs: 4000,
+                }
+            );
 
-            const rawItems = Array.isArray(res.data)
-                ? res.data
-                : Array.isArray((res.data as { data?: unknown[] })?.data)
-                  ? (res.data as { data: unknown[] }).data
+            const rawItems = Array.isArray(payload)
+                ? payload
+                : Array.isArray((payload as { data?: unknown[] })?.data)
+                  ? (payload as { data: unknown[] }).data
                   : [];
 
             if (!rawItems || rawItems.length === 0) return null;

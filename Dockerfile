@@ -22,11 +22,11 @@ RUN --mount=type=secret,id=github_token \
             exit 1; \
         fi; \
         printf "@lotso-trading:registry=https://npm.pkg.github.com/\n//npm.pkg.github.com/:_authToken=%s\n" "$TOKEN" > "$HOME/.npmrc"; \
-        deno cache --min-dep-age=0 src/main.ts; \
+        deno cache --min-dep-age=0 src/main.ts src/infrastructure/adapters/polymarket-clob.adapter.ts src/infrastructure/adapters/polygon-rpc-tracker.adapter.ts; \
         mkdir -p /home/deno; \
         chown -R deno:deno /app /deno-dir /home/deno \
     '
 
 USER deno
 
-CMD ["deno", "run", "--cached-only", "--allow-env", "--allow-read=/app,/deno-dir,/tmp", "--allow-net", "--allow-sys=hostname,cpus,networkInterfaces,uid,gid,osRelease,homedir", "src/main.ts"]
+CMD ["deno", "run", "--cached-only", "--v8-flags=--optimize-for-size,--max-old-space-size=96,--max-semi-space-size=2", "--allow-env", "--allow-read=/app,/deno-dir,/tmp", "--allow-net", "--allow-sys=hostname,cpus,networkInterfaces,uid,gid,osRelease,homedir", "src/main.ts"]

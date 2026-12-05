@@ -1,5 +1,5 @@
 import type { DetectedTrade, ExecutedTrade, OpenPosition } from "@lotso-trading/shared";
-import axios from "axios";
+import { fetchJson } from "../../common/http-client.ts";
 import type { ExecutionOptions, IExecutorPort } from "../../domain/ports/executor.port.ts";
 
 export class DryRunExecutorAdapter implements IExecutorPort {
@@ -46,12 +46,12 @@ export class DryRunExecutorAdapter implements IExecutorPort {
 
     async getCurrentBestPrice(conditionId: string, side: "BUY" | "SELL"): Promise<number | null> {
         try {
-            const res = await axios.get<{ price?: string | number }>(`${this.clobApiUrl}/price`, {
+            const data = await fetchJson<{ price?: string | number }>(`${this.clobApiUrl}/price`, {
                 params: { token_id: conditionId, side: side.toLowerCase() },
-                timeout: 3000,
+                timeoutMs: 3000,
             });
-            if (res.data?.price) {
-                return Number(res.data.price);
+            if (data?.price) {
+                return Number(data.price);
             }
         } catch (_err: unknown) {
             // Si le carnet est momentanément indisponible, on renvoie null

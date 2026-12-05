@@ -1,4 +1,4 @@
-import { assertEquals } from "jsr:@std/assert";
+import { assertEquals, assertRejects } from "jsr:@std/assert";
 import {
     DEFAULT_RISK_CONFIG,
     type DetectedTrade,
@@ -7,10 +7,11 @@ import {
     type TargetTrader,
 } from "@lotso-trading/shared";
 import { OrderPostStatus } from "@polymarket/client";
-import axios from "axios";
 import { ReplicateTradeUseCase } from "../src/application/use-cases/replicate-trade.use-case.ts";
 import { SettlePositionsUseCase } from "../src/application/use-cases/settle-positions.use-case.ts";
 import { mapWithConcurrency } from "../src/common/async-pool.ts";
+import { fetchJson } from "../src/common/http-client.ts";
+import { polygonChain } from "../src/common/polygon-chain.ts";
 import type { IApiClientPort } from "../src/domain/ports/api-client.port.ts";
 import type { ExecutionOptions, IExecutorPort } from "../src/domain/ports/executor.port.ts";
 import type { INotifierPort } from "../src/domain/ports/notifier.port.ts";
@@ -76,34 +77,45 @@ Deno.test("mapWithConcurrency - préserve l'ordre et respecte le plafond de conc
 });
 
 Deno.test("ApiBackendClientAdapter - cache RiskConfig via WS et coalescing single-flight getMetrics", async () => {
-    const origGet = axios.get;
+    const origFetch = globalThis.fetch;
     let configCalls = 0;
     let metricsCalls = 0;
 
     try {
-        (axios as unknown as { get: typeof axios.get }).get = (async (url: string) => {
+        globalThis.fetch = (async (input: string | URL | Request) => {
+            const url =
+                typeof input === "string"
+                    ? input
+                    : input instanceof URL
+                      ? input.toString()
+                      : input.url;
             if (url.endsWith("/api/config")) {
                 configCalls++;
                 await new Promise((r) => setTimeout(r, 10));
-                return {
-                    data: {
+                return new Response(
+                    JSON.stringify({
                         success: true,
                         data: { ...DEFAULT_RISK_CONFIG, maxSlippagePercent: 3 },
-                    },
-                };
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } }
+                );
             }
             if (url.endsWith("/api/metrics")) {
                 metricsCalls++;
                 await new Promise((r) => setTimeout(r, 15));
-                return {
-                    data: {
+                return new Response(
+                    JSON.stringify({
                         success: true,
                         data: { realizedPnlUsdc: 10, availableCashUsdc: 500 },
-                    },
-                };
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } }
+                );
             }
-            return { data: { success: true, data: [] } };
-        }) as unknown as typeof axios.get;
+            return new Response(JSON.stringify({ success: true, data: [] }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            });
+        }) as typeof globalThis.fetch;
 
         const client = new ApiBackendClientAdapter("http://api:3000", "secret", 5_000, 60_000);
 
@@ -126,7 +138,7 @@ Deno.test("ApiBackendClientAdapter - cache RiskConfig via WS et coalescing singl
         assertEquals(m1?.availableCashUsdc, 500);
         assertEquals(m2?.availableCashUsdc, 500);
     } finally {
-        (axios as unknown as { get: typeof axios.get }).get = origGet;
+        globalThis.fetch = origFetch;
     }
 });
 
@@ -226,14 +238,17 @@ Deno.test("ReplicateTradeUseCase - court-circuite les I/O sur rejet local et n'a
 });
 
 Deno.test("DryRunExecutorAdapter - réutilise currentMarketPrice sans double appel CLOB /price", async () => {
-    const origGet = axios.get;
+    const origFetch = globalThis.fetch;
     let clobPriceCalls = 0;
 
     try {
-        (axios as unknown as { get: typeof axios.get }).get = (async () => {
+        globalThis.fetch = (async () => {
             clobPriceCalls++;
-            return { data: { price: "0.52" } };
-        }) as unknown as typeof axios.get;
+            return new Response(JSON.stringify({ price: "0.52" }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            });
+        }) as typeof globalThis.fetch;
 
         const dryExecutor = new DryRunExecutorAdapter("https://clob.polymarket.com", 1000);
         const executed = await dryExecutor.executeBuy(makeTrade(), 25, {
@@ -243,7 +258,7 @@ Deno.test("DryRunExecutorAdapter - réutilise currentMarketPrice sans double app
         assertEquals(clobPriceCalls, 0);
         assertEquals(executed.executedPrice > 0.51, true);
     } finally {
-        (axios as unknown as { get: typeof axios.get }).get = origGet;
+        globalThis.fetch = origFetch;
     }
 });
 
@@ -301,47 +316,49 @@ Deno.test("PolymarketClobAdapter - met en cache le solde collatéral 5s et l'inv
 Deno.test("HybridTrackerAdapter - déduplique les doublons exacts mais conserve plusieurs legs dans une même tx", async () => {
     const apiTracker = new PolymarketApiTrackerAdapter("https://data-api.polymarket.com", 60_000);
     const received: DetectedTrade[] = [];
-    const origGet = axios.get;
+    const origFetch = globalThis.fetch;
     const nowSec = Math.floor(Date.now() / 1000);
 
     try {
-        (axios as unknown as { get: typeof axios.get }).get = (async () => ({
-            data: [
-                {
-                    id: "leg-1",
-                    timestamp: nowSec + 10,
-                    side: "BUY",
-                    price: 0.4,
-                    size: 10,
-                    condition_id: "0xcond_multi",
-                    token_id: "111111111111111111111111",
-                    transaction_hash: "0xsametx",
-                    outcome: "Yes",
-                },
-                {
-                    id: "leg-2",
-                    timestamp: nowSec + 10,
-                    side: "BUY",
-                    price: 0.6,
-                    size: 15,
-                    condition_id: "0xcond_multi",
-                    token_id: "222222222222222222222222",
-                    transaction_hash: "0xsametx",
-                    outcome: "No",
-                },
-                {
-                    id: "leg-2-dup",
-                    timestamp: nowSec + 10,
-                    side: "BUY",
-                    price: 0.6,
-                    size: 15,
-                    condition_id: "0xcond_multi",
-                    token_id: "222222222222222222222222",
-                    transaction_hash: "0xsametx",
-                    outcome: "No",
-                },
-            ],
-        })) as unknown as typeof axios.get;
+        globalThis.fetch = (async () =>
+            new Response(
+                JSON.stringify([
+                    {
+                        id: "leg-1",
+                        timestamp: nowSec + 10,
+                        side: "BUY",
+                        price: 0.4,
+                        size: 10,
+                        condition_id: "0xcond_multi",
+                        token_id: "111111111111111111111111",
+                        transaction_hash: "0xsametx",
+                        outcome: "Yes",
+                    },
+                    {
+                        id: "leg-2",
+                        timestamp: nowSec + 10,
+                        side: "BUY",
+                        price: 0.6,
+                        size: 15,
+                        condition_id: "0xcond_multi",
+                        token_id: "222222222222222222222222",
+                        transaction_hash: "0xsametx",
+                        outcome: "No",
+                    },
+                    {
+                        id: "leg-2-dup",
+                        timestamp: nowSec + 10,
+                        side: "BUY",
+                        price: 0.6,
+                        size: 15,
+                        condition_id: "0xcond_multi",
+                        token_id: "222222222222222222222222",
+                        transaction_hash: "0xsametx",
+                        outcome: "No",
+                    },
+                ]),
+                { status: 200, headers: { "content-type": "application/json" } }
+            )) as typeof globalThis.fetch;
 
         const hybrid = new HybridTrackerAdapter(apiTracker, null);
         await hybrid.start([makeTarget()], (t) => {
@@ -354,7 +371,7 @@ Deno.test("HybridTrackerAdapter - déduplique les doublons exacts mais conserve 
         assertEquals(received[0]?.outcomeLabel, "Yes");
         assertEquals(received[1]?.outcomeLabel, "No");
     } finally {
-        (axios as unknown as { get: typeof axios.get }).get = origGet;
+        globalThis.fetch = origFetch;
     }
 });
 
@@ -431,4 +448,66 @@ Deno.test("SettlePositionsUseCase - évite Gamma quand CLOB indique closed:false
     } finally {
         globalThis.fetch = origFetch;
     }
+});
+
+Deno.test("fetchJson - sérialise params GET, corps JSON POST, réponses vides et erreurs HTTP", async () => {
+    const origFetch = globalThis.fetch;
+    let capturedUrl = "";
+    let capturedMethod = "";
+    let capturedContentType = "";
+    let capturedBody = "";
+
+    try {
+        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+            capturedUrl = String(input);
+            capturedMethod = init?.method ?? "GET";
+            const headers = (init?.headers ?? {}) as Record<string, string>;
+            capturedContentType = headers["content-type"] ?? "";
+            capturedBody = typeof init?.body === "string" ? init.body : "";
+
+            if (capturedUrl.includes("/fail")) {
+                return new Response("down", { status: 503, statusText: "Service Unavailable" });
+            }
+            if (capturedUrl.includes("/empty")) {
+                return new Response(null, { status: 204 });
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }) as typeof globalThis.fetch;
+
+        const getRes = await fetchJson<{ ok: boolean }>("http://api:3000/items", {
+            params: { limit: 10, filter: "yes", ignored: undefined },
+        });
+        assertEquals(getRes.ok, true);
+        assertEquals(capturedMethod, "GET");
+        assertEquals(capturedUrl, "http://api:3000/items?limit=10&filter=yes");
+
+        await fetchJson("http://api:3000/items", {
+            method: "POST",
+            headers: { "x-bot-api-key": "k" },
+            body: { amount: 42 },
+        });
+        assertEquals(capturedMethod, "POST");
+        assertEquals(capturedContentType, "application/json");
+        assertEquals(capturedBody, JSON.stringify({ amount: 42 }));
+
+        const emptyRes = await fetchJson("http://api:3000/empty");
+        assertEquals(emptyRes, undefined);
+
+        await assertRejects(
+            () => fetchJson("http://api:3000/fail"),
+            Error,
+            "HTTP 503 Service Unavailable"
+        );
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+Deno.test("polygonChain - expose l'ID Polygon PoS (137) et multicall3 sans importer viem/chains", () => {
+    assertEquals(polygonChain.id, 137);
+    assertEquals(polygonChain.name, "Polygon");
+    assertEquals(
+        polygonChain.contracts.multicall3.address,
+        "0xca11bde05977b3631167028862be2a173976ca11"
+    );
 });
