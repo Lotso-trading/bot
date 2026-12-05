@@ -13,6 +13,7 @@ import {
     type WhaleTradeBotAction,
     type WhaleTradeRecord,
 } from "@lotso-trading/shared";
+import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
 import type { IExecutorPort } from "../../domain/ports/executor.port.ts";
 import type { INotifierPort } from "../../domain/ports/notifier.port.ts";
@@ -498,6 +499,7 @@ export class ReplicateTradeUseCase {
             eventSlug: trade.eventSlug,
             marketQuestion: trade.marketQuestion,
             outcomeLabel: trade.outcomeLabel,
+            ...pickMarketOptionFields(trade as Partial<MarketOptionFields>),
             endDate: trade.endDate,
             side: trade.side,
             price: trade.price,
@@ -586,6 +588,7 @@ export class ReplicateTradeUseCase {
             eventSlug: trade.eventSlug,
             marketQuestion: trade.marketQuestion,
             outcomeLabel: trade.outcomeLabel,
+            ...pickMarketOptionFields(trade as Partial<MarketOptionFields>),
             side: trade.side,
             targetPrice: trade.price,
             executedPrice: intended?.intendedPrice ?? trade.price,

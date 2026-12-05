@@ -5,6 +5,11 @@ import {
 } from "@lotso-trading/shared";
 import { mapWithConcurrency } from "../../common/async-pool.ts";
 import { fetchJson } from "../../common/http-client.ts";
+import {
+    extractRawMarketOptionFields,
+    normalizeRawActivityItem,
+    pickMarketOptionFields,
+} from "../../common/market-options.ts";
 import type { ITrackerPort, OnTradeCallback } from "../../domain/ports/tracker.port.ts";
 
 interface TargetPollResult {
@@ -143,7 +148,8 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
                     if (preTsMs <= lastChecked) continue;
                 }
 
-                const parsed = PolymarketRawActivityTradeSchema.safeParse(item);
+                const normalizedItem = normalizeRawActivityItem(item);
+                const parsed = PolymarketRawActivityTradeSchema.safeParse(normalizedItem);
                 if (!parsed.success) continue;
 
                 const raw = parsed.data;
@@ -207,6 +213,11 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
                     raw.market?.end_date_iso ||
                     raw.market?.game_start_time;
 
+                const optionFields = extractRawMarketOptionFields(
+                    raw as Record<string, unknown>,
+                    outcomeIndex
+                );
+
                 freshTrades.push({
                     id: `det_${raw.id || txHash || `${address}_${timestampMs}`}`,
                     targetAddress: target.address,
@@ -217,7 +228,8 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
                     endDate,
                     assetAddress: tokenId || conditionId,
                     outcomeIndex,
-                    outcomeLabel: raw.outcome?.trim() || "Yes",
+                    outcomeLabel: optionFields.outcomeLabel,
+                    ...pickMarketOptionFields(optionFields),
                     side: raw.side,
                     price: raw.price,
                     sizeShares: raw.size,

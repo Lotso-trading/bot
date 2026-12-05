@@ -6,6 +6,7 @@ import {
     type OpenPosition,
     type TargetTrader,
 } from "@lotso-trading/shared";
+import { formatDiscordChoice, type MarketOptionFields } from "../../common/market-options.ts";
 import type { INotifierPort } from "../../domain/ports/notifier.port.ts";
 
 export interface DiscordWebhookConfig {
@@ -51,7 +52,9 @@ export class DiscordWebhookAdapter implements INotifierPort {
         const dryRunBadge = trade.isDryRun ? " [SIMULATION]" : " [RÉEL]";
         const marketUrl = this.getMarketUrl(trade.marketSlug);
         const question = trade.marketQuestion || "Marché Polymarket";
-        const outcome = trade.outcomeLabel || "YES";
+        const outcome = formatDiscordChoice(
+            trade as { outcomeLabel?: string } & Partial<MarketOptionFields>
+        );
 
         const payload: DiscordWebhookPayload = {
             username: "Lotso",
@@ -122,7 +125,14 @@ export class DiscordWebhookAdapter implements INotifierPort {
         const marketSlug = trade.marketSlug || position?.marketSlug;
         const marketUrl = this.getMarketUrl(marketSlug);
         const question = trade.marketQuestion || position?.marketQuestion || "Marché Polymarket";
-        const outcome = trade.outcomeLabel || position?.outcomeLabel || "YES";
+        const tradeOpts = trade as { outcomeLabel?: string } & Partial<MarketOptionFields>;
+        const posOpts = position as
+            | ({ outcomeLabel?: string } & Partial<MarketOptionFields>)
+            | undefined;
+        const outcome = formatDiscordChoice({
+            outcomeLabel: tradeOpts.outcomeLabel || posOpts?.outcomeLabel,
+            groupItemTitle: tradeOpts.groupItemTitle || posOpts?.groupItemTitle,
+        });
         const investedUsdc = position ? trade.shares * position.avgEntryPrice : 0;
         const pnlUsdc = position ? trade.costUsdc - investedUsdc : 0;
         const pnlSign = pnlUsdc >= 0 ? "+" : "";

@@ -1,5 +1,6 @@
 import type { DetectedTrade, ExecutedTrade, OpenPosition } from "@lotso-trading/shared";
 import { fetchJson } from "../../common/http-client.ts";
+import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
 import type { ExecutionOptions, IExecutorPort } from "../../domain/ports/executor.port.ts";
 
 export class DryRunExecutorAdapter implements IExecutorPort {
@@ -87,6 +88,7 @@ export class DryRunExecutorAdapter implements IExecutorPort {
             eventSlug: trade.eventSlug,
             marketQuestion: trade.marketQuestion,
             outcomeLabel: trade.outcomeLabel,
+            ...pickMarketOptionFields(trade as Partial<MarketOptionFields>),
             endDate: trade.endDate,
             side: "BUY",
             targetPrice: trade.price,
@@ -123,6 +125,7 @@ export class DryRunExecutorAdapter implements IExecutorPort {
             eventSlug: position.eventSlug,
             marketQuestion: position.marketQuestion,
             outcomeLabel: position.outcomeLabel,
+            ...pickMarketOptionFields(position as Partial<MarketOptionFields>),
             side: "SELL",
             targetPrice: marketPrice,
             executedPrice,

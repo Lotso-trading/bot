@@ -7,6 +7,7 @@ import {
     type SecureClient,
 } from "@polymarket/client";
 import { fetchBalanceAllowance } from "@polymarket/client/actions";
+import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
 import type { ExecutionOptions, IExecutorPort } from "../../domain/ports/executor.port.ts";
 import {
     type BalanceAllowanceFetcher,
@@ -286,6 +287,7 @@ export class PolymarketClobAdapter implements IExecutorPort {
             eventSlug: trade.eventSlug,
             marketQuestion: trade.marketQuestion,
             outcomeLabel: trade.outcomeLabel,
+            ...pickMarketOptionFields(trade as Partial<MarketOptionFields>),
             endDate: trade.endDate,
             side: "BUY",
             targetPrice,
@@ -392,6 +394,7 @@ export class PolymarketClobAdapter implements IExecutorPort {
             eventSlug: position.eventSlug,
             marketQuestion: position.marketQuestion,
             outcomeLabel: position.outcomeLabel,
+            ...pickMarketOptionFields(position as Partial<MarketOptionFields>),
             side: "SELL",
             targetPrice,
             executedPrice,
