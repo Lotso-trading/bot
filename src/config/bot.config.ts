@@ -16,6 +16,7 @@ export interface BotRuntimeConfig {
     readonly negRiskExchangeAddress: string;
     readonly apiInternalUrl: string;
     readonly apiWsUrl: string;
+    readonly botInternalApiKey: string;
     readonly discordBuyWebhookUrl?: string;
     readonly discordSellWebhookUrl?: string;
     readonly discordClosedPositionsWebhookUrl?: string;
@@ -68,6 +69,7 @@ export function loadBotConfig(): BotRuntimeConfig {
                       .replace(/^http/, "ws")
                       .replace(/:3000$/, ":3001")
                 : "ws://localhost:3001"),
+        botInternalApiKey: Deno.env.get("BOT_INTERNAL_API_KEY")?.trim() || "",
         discordBuyWebhookUrl:
             Deno.env.get("DISCORD_BUY_WEBHOOK_URL") ||
             Deno.env.get("DISCORD_WEBHOOK_URL") ||

@@ -2053,3 +2053,74 @@ Deno.test("PolymarketApiTrackerAdapter - démarre par défaut à now (lookbackMs
         axios.get = originalGet;
     }
 });
+
+Deno.test("ApiBackendClientAdapter & ApiWebSocketClientAdapter - transmettent x-bot-api-key sur HTTP et WebSocket", async () => {
+    const origGet = axios.get;
+    const origPost = axios.post;
+    let capturedGetHeader = "";
+    let capturedPostHeader = "";
+
+    try {
+        (axios as unknown as { get: typeof axios.get }).get = (async (
+            _url: string,
+            config?: { headers?: Record<string, string> }
+        ) => {
+            capturedGetHeader = config?.headers?.["x-bot-api-key"] || "";
+            return { data: { success: true, data: [] } };
+        }) as unknown as typeof axios.get;
+
+        (axios as unknown as { post: typeof axios.post }).post = (async (
+            _url: string,
+            _data?: unknown,
+            config?: { headers?: Record<string, string> }
+        ) => {
+            capturedPostHeader = config?.headers?.["x-bot-api-key"] || "";
+            return { data: { success: true } };
+        }) as unknown as typeof axios.post;
+
+        const client = new ApiBackendClientAdapter("http://api:3000", "bot-secret-xyz");
+        await client.getActiveTargets();
+        await client.sendHeartbeat("1.0.0", true);
+        assertEquals(capturedGetHeader, "bot-secret-xyz");
+        assertEquals(capturedPostHeader, "bot-secret-xyz");
+    } finally {
+        (axios as unknown as { get: typeof axios.get }).get = origGet;
+        (axios as unknown as { post: typeof axios.post }).post = origPost;
+    }
+
+    let capturedWsApiKey = "";
+    let serverSocket: WebSocket | null = null;
+    const server = Deno.serve({ port: 0, onListen() {} }, (req) => {
+        capturedWsApiKey = req.headers.get("x-bot-api-key") || "";
+        const { socket, response } = Deno.upgradeWebSocket(req);
+        serverSocket = socket;
+        socket.onmessage = () => {};
+        return response;
+    });
+
+    const port = (server.addr as Deno.NetAddr).port;
+    const wsClient = new ApiWebSocketClientAdapter(
+        `ws://127.0.0.1:${port}`,
+        "1.0.0",
+        true,
+        "bot-ws-secret-123"
+    );
+
+    try {
+        await new Promise<void>((resolve) => {
+            wsClient.onConnect(() => resolve());
+            wsClient.connect();
+        });
+        assertEquals(capturedWsApiKey, "bot-ws-secret-123");
+    } finally {
+        wsClient.disconnect();
+        const sock = serverSocket as WebSocket | null;
+        if (sock && sock.readyState === WebSocket.OPEN) {
+            await new Promise<void>((resolve) => {
+                sock.onclose = () => resolve();
+                sock.close();
+            });
+        }
+        await server.shutdown();
+    }
+});

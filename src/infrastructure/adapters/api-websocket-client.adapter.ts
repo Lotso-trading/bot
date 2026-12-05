@@ -1,4 +1,5 @@
 import type { RiskConfig } from "@lotso-trading/shared";
+import { WebSocket as WsClient } from "ws";
 
 interface WsEventMessage {
     event?: string;
@@ -16,7 +17,7 @@ export type PositionClosedCallback = (data: {
 export type CheckResolutionsCallback = () => void | Promise<void>;
 
 export class ApiWebSocketClientAdapter {
-    private socket: WebSocket | null = null;
+    private socket: WsClient | null = null;
     private isRunning = false;
     private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     private connectCallbacks: Set<ConnectCallback> = new Set();
@@ -28,7 +29,8 @@ export class ApiWebSocketClientAdapter {
     constructor(
         private readonly wsUrl: string,
         private readonly botVersion?: string,
-        private readonly dryRun?: boolean
+        private readonly dryRun?: boolean,
+        private readonly botApiKey?: string
     ) {}
 
     connect(): void {
@@ -50,9 +52,13 @@ export class ApiWebSocketClientAdapter {
                 ? `${this.wsUrl}&role=bot${versionParam}${dryRunParam}`
                 : `${this.wsUrl}?role=bot${versionParam}${dryRunParam}`;
 
-            this.socket = new WebSocket(url);
+            const wsOptions = this.botApiKey
+                ? { headers: { "x-bot-api-key": this.botApiKey } }
+                : undefined;
 
-            this.socket.onopen = () => {
+            this.socket = new WsClient(url, wsOptions);
+
+            this.socket.on("open", () => {
                 console.log(`[BotWsClient] Connecté au flux temps réel de l'API (${url})`);
                 try {
                     this.socket?.send(
@@ -71,11 +77,11 @@ export class ApiWebSocketClientAdapter {
                         console.warn("[BotWsClient] Erreur callback onConnect:", err);
                     });
                 }
-            };
+            });
 
-            this.socket.onmessage = async (event: MessageEvent) => {
+            this.socket.on("message", async (rawData: unknown) => {
                 try {
-                    const payload = JSON.parse(String(event.data)) as WsEventMessage;
+                    const payload = JSON.parse(String(rawData)) as WsEventMessage;
                     if (!payload?.event) return;
 
                     if (
@@ -111,9 +117,9 @@ export class ApiWebSocketClientAdapter {
                 } catch (err: unknown) {
                     console.warn("[BotWsClient] Erreur parsing message WebSocket:", err);
                 }
-            };
+            });
 
-            this.socket.onclose = () => {
+            this.socket.on("close", () => {
                 this.socket = null;
                 if (this.isRunning) {
                     console.log(
@@ -121,11 +127,15 @@ export class ApiWebSocketClientAdapter {
                     );
                     this.scheduleReconnect();
                 }
-            };
+            });
 
-            this.socket.onerror = () => {
-                this.socket?.close();
-            };
+            this.socket.on("error", () => {
+                try {
+                    this.socket?.close();
+                } catch (_err: unknown) {
+                    // Ignoré
+                }
+            });
         } catch (_err: unknown) {
             this.scheduleReconnect();
         }

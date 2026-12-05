@@ -9,20 +9,36 @@ import {
     type UnresolvedWhaleTradeMarket,
     type WhaleTradeRecord,
 } from "@lotso-trading/shared";
-import axios from "axios";
+import axios, { type AxiosRequestConfig } from "axios";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
 
 export class ApiBackendClientAdapter implements IApiClientPort {
     private lastKnownPositions: OpenPosition[] = [];
     private lastKnownTargets: TargetTrader[] = [];
 
-    constructor(private readonly baseUrl: string) {}
+    constructor(
+        private readonly baseUrl: string,
+        private readonly botApiKey?: string
+    ) {}
+
+    private buildRequestConfig(config: AxiosRequestConfig = {}): AxiosRequestConfig {
+        if (!this.botApiKey) {
+            return config;
+        }
+        return {
+            ...config,
+            headers: {
+                ...(config.headers || {}),
+                "x-bot-api-key": this.botApiKey,
+            },
+        };
+    }
 
     async getActiveTargets(): Promise<TargetTrader[]> {
         try {
             const res = await axios.get<{ success: boolean; data: TargetTrader[] }>(
                 `${this.baseUrl}/api/targets`,
-                { timeout: 5000 }
+                this.buildRequestConfig({ timeout: 5000 })
             );
             if (res.data?.success && Array.isArray(res.data.data)) {
                 this.lastKnownTargets = res.data.data.filter((t) => t.enabled);
@@ -43,7 +59,7 @@ export class ApiBackendClientAdapter implements IApiClientPort {
             const res = await axios.get<{
                 success: boolean;
                 data: RiskConfig;
-            }>(`${this.baseUrl}/api/config`, { timeout: 5000 });
+            }>(`${this.baseUrl}/api/config`, this.buildRequestConfig({ timeout: 5000 }));
             if (res.data?.success && res.data.data) {
                 return res.data.data;
             }
@@ -76,9 +92,11 @@ export class ApiBackendClientAdapter implements IApiClientPort {
             ) {
                 payload.liveBalanceUsdc = liveBalanceUsdc;
             }
-            await axios.post(`${this.baseUrl}/api/config/heartbeat`, payload, {
-                timeout: 3000,
-            });
+            await axios.post(
+                `${this.baseUrl}/api/config/heartbeat`,
+                payload,
+                this.buildRequestConfig({ timeout: 3000 })
+            );
         } catch (_err: unknown) {
             // Ignoré si l'API est temporairement indisponible
         }
@@ -86,7 +104,11 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
     async sendShutdown(): Promise<void> {
         try {
-            await axios.post(`${this.baseUrl}/api/config/shutdown`, {}, { timeout: 2000 });
+            await axios.post(
+                `${this.baseUrl}/api/config/shutdown`,
+                {},
+                this.buildRequestConfig({ timeout: 2000 })
+            );
         } catch (_err: unknown) {
             // Ignoré lors de la fermeture
         }
@@ -96,7 +118,7 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         try {
             const res = await axios.get<{ success: boolean; data: OpenPosition[] }>(
                 `${this.baseUrl}/api/positions`,
-                { timeout: 5000 }
+                this.buildRequestConfig({ timeout: 5000 })
             );
             if (res.data?.success && Array.isArray(res.data.data)) {
                 this.lastKnownPositions = res.data.data;
@@ -136,7 +158,7 @@ export class ApiBackendClientAdapter implements IApiClientPort {
                     initialCapitalUsdc?: number;
                     totalSettledPayoutUsdc?: number;
                 };
-            }>(`${this.baseUrl}/api/metrics`, { timeout: 5000 });
+            }>(`${this.baseUrl}/api/metrics`, this.buildRequestConfig({ timeout: 5000 }));
             if (res.data?.success && res.data.data) {
                 return res.data.data;
             }
@@ -150,14 +172,14 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         try {
             const res = await axios.get<{ success: boolean; data?: { exists?: boolean } }>(
                 `${this.baseUrl}/api/trades/exists`,
-                {
+                this.buildRequestConfig({
                     params: {
                         detectedTradeId,
                         ...(transactionHash ? { transactionHash } : {}),
                         isDryRun: "false",
                     },
                     timeout: 4000,
-                }
+                })
             );
             return Boolean(res.data?.data?.exists);
         } catch (err: unknown) {
@@ -174,7 +196,7 @@ export class ApiBackendClientAdapter implements IApiClientPort {
             const res = await axios.post<{ success: boolean; data: ExecutedTrade }>(
                 `${this.baseUrl}/api/trades`,
                 trade,
-                { timeout: 5000 }
+                this.buildRequestConfig({ timeout: 5000 })
             );
             if (res.data?.success && res.data.data) {
                 return res.data.data;
@@ -190,7 +212,7 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         try {
             const res = await axios.get<{ success: boolean; data: OpenPosition[] }>(
                 `${this.baseUrl}/api/positions/unredeemed`,
-                { timeout: 5000 }
+                this.buildRequestConfig({ timeout: 5000 })
             );
             if (res.data?.success && Array.isArray(res.data.data)) {
                 return res.data.data;
@@ -210,7 +232,7 @@ export class ApiBackendClientAdapter implements IApiClientPort {
             const res = await axios.post<{ success: boolean; data?: OpenPosition }>(
                 `${this.baseUrl}/api/positions/${conditionId}/redeem`,
                 { txHash },
-                { timeout: 5000 }
+                this.buildRequestConfig({ timeout: 5000 })
             );
             return res.data?.data ?? null;
         } catch (err: unknown) {
@@ -230,7 +252,7 @@ export class ApiBackendClientAdapter implements IApiClientPort {
             const res = await axios.post<{ success: boolean; data?: OpenPosition | null }>(
                 `${this.baseUrl}/api/positions/${conditionId}/close`,
                 payload,
-                { timeout: 8000 }
+                this.buildRequestConfig({ timeout: 8000 })
             );
             return res.data?.data ?? null;
         } catch (err: unknown) {
@@ -247,7 +269,7 @@ export class ApiBackendClientAdapter implements IApiClientPort {
             const res = await axios.post<{ success: boolean; data?: WhaleTradeRecord }>(
                 `${this.baseUrl}/api/whale-trades`,
                 trade,
-                { timeout: 5000 }
+                this.buildRequestConfig({ timeout: 5000 })
             );
             return res.data?.data ?? null;
         } catch (err: unknown) {
@@ -261,10 +283,13 @@ export class ApiBackendClientAdapter implements IApiClientPort {
             const res = await axios.get<{
                 success: boolean;
                 data?: UnresolvedWhaleTradeMarket[];
-            }>(`${this.baseUrl}/api/whale-trades/unresolved-markets`, {
-                params: { limit },
-                timeout: 5000,
-            });
+            }>(
+                `${this.baseUrl}/api/whale-trades/unresolved-markets`,
+                this.buildRequestConfig({
+                    params: { limit },
+                    timeout: 5000,
+                })
+            );
             return Array.isArray(res.data?.data) ? res.data.data : [];
         } catch (err: unknown) {
             console.warn("[ApiClient] Erreur récupération marchés ouverts des baleines:", err);
@@ -279,7 +304,11 @@ export class ApiBackendClientAdapter implements IApiClientPort {
             const res = await axios.post<{
                 success: boolean;
                 data?: { updatedCount: number };
-            }>(`${this.baseUrl}/api/whale-trades/resolutions`, payload, { timeout: 8000 });
+            }>(
+                `${this.baseUrl}/api/whale-trades/resolutions`,
+                payload,
+                this.buildRequestConfig({ timeout: 8000 })
+            );
             return res.data?.data ?? { updatedCount: 0 };
         } catch (err: unknown) {
             console.warn("[ApiClient] Erreur synchronisation résolutions des baleines:", err);

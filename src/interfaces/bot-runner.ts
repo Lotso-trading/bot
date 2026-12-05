@@ -83,7 +83,16 @@ export class BotRunner {
 
         this.isRunning = true;
 
-        const apiClient = new ApiBackendClientAdapter(this.config.apiInternalUrl);
+        if (!this.config.botInternalApiKey) {
+            throw new Error(
+                "[BotRunner] Démarrage refusé — variable d'environnement obligatoire manquante : BOT_INTERNAL_API_KEY"
+            );
+        }
+
+        const apiClient = new ApiBackendClientAdapter(
+            this.config.apiInternalUrl,
+            this.config.botInternalApiKey
+        );
         const notifier = new DiscordWebhookAdapter({
             buyWebhookUrl: this.config.discordBuyWebhookUrl,
             sellWebhookUrl: this.config.discordSellWebhookUrl,
@@ -143,7 +152,8 @@ export class BotRunner {
         this.wsClient = new ApiWebSocketClientAdapter(
             this.config.apiWsUrl,
             botVersion,
-            this.config.dryRun
+            this.config.dryRun,
+            this.config.botInternalApiKey
         );
 
         // Resynchronisation des cibles + heartbeat à chaque connexion/reconnexion WebSocket
