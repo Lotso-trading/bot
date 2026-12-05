@@ -1,4 +1,5 @@
 import type { BatchWhaleTradeResolutionItem, ClosePositionInput } from "@lotso-trading/shared";
+import { mapWithConcurrency } from "../../common/async-pool.ts";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
 
 export interface SettlePositionsResult {
@@ -24,13 +25,38 @@ interface MarketResolutionCheck {
     endDate?: string;
 }
 
+interface ClobMarketPayload {
+    closed?: boolean;
+    accepting_orders?: boolean;
+    end_date_iso?: string;
+    game_start_time?: string;
+    tokens?: Array<{ outcome?: string; winner?: boolean; price?: number | string }>;
+}
+
+interface GammaMarketPayload {
+    conditionId?: string;
+    closed?: boolean;
+    umaResolutionStatus?: string;
+    endDate?: string;
+    endDateIso?: string;
+    tokens?: Array<{ outcome?: string; winner?: boolean }>;
+    outcomePrices?: string[] | string;
+    outcomes?: string[] | string;
+}
+
+interface RawMarketSnapshot {
+    readonly clobData: ClobMarketPayload | null;
+    readonly gammaMarket: GammaMarketPayload | null;
+}
+
 export class SettlePositionsUseCase {
     private inFlightPromise: Promise<SettlePositionsResult> | null = null;
 
     constructor(
         private readonly apiClient: IApiClientPort,
         private readonly clobApiUrl = "https://clob.polymarket.com",
-        private readonly gammaApiUrl = "https://gamma-api.polymarket.com"
+        private readonly gammaApiUrl = "https://gamma-api.polymarket.com",
+        private readonly concurrency = 5
     ) {}
 
     async execute(): Promise<SettlePositionsResult> {
@@ -54,15 +80,26 @@ export class SettlePositionsUseCase {
         let settledCount = 0;
         const wonConditionIds: string[] = [];
         const redeemableConditionIds: string[] = [];
-        const resolutionCache = new Map<string, MarketResolutionCheck>();
+        const marketCache = new Map<string, Promise<RawMarketSnapshot>>();
 
-        for (const pos of openPositions) {
-            if (!pos.conditionId || pos.conditionId === "0x") continue;
-            if (pos.status === "CLOSED" || pos.totalShares <= 0) continue;
+        const eligiblePositions = openPositions.filter(
+            (pos) =>
+                Boolean(pos.conditionId) &&
+                pos.conditionId !== "0x" &&
+                pos.status !== "CLOSED" &&
+                pos.totalShares > 0
+        );
 
-            const resolution = await this.checkMarketResolution(pos);
-            const cacheKey = `${pos.conditionId.toLowerCase()}:${pos.outcomeLabel.trim().toLowerCase()}`;
-            resolutionCache.set(cacheKey, resolution);
+        const resolvedPositions = await mapWithConcurrency(
+            eligiblePositions,
+            this.concurrency,
+            async (pos) => ({
+                pos,
+                resolution: await this.checkMarketResolution(pos, marketCache),
+            })
+        );
+
+        for (const { pos, resolution } of resolvedPositions) {
             if (!resolution.isClosed || !resolution.resolutionType) {
                 continue;
             }
@@ -119,13 +156,13 @@ export class SettlePositionsUseCase {
             }
         }
 
-        await this.reconcileWhaleTradeMarkets(resolutionCache);
+        await this.reconcileWhaleTradeMarkets(marketCache);
 
         return { settledCount, wonConditionIds, redeemableConditionIds };
     }
 
     private async reconcileWhaleTradeMarkets(
-        cache: Map<string, MarketResolutionCheck>
+        marketCache: Map<string, Promise<RawMarketSnapshot>>
     ): Promise<void> {
         if (
             !this.apiClient.getUnresolvedWhaleTradeMarkets ||
@@ -138,41 +175,29 @@ export class SettlePositionsUseCase {
             const markets = await this.apiClient.getUnresolvedWhaleTradeMarkets(30);
             if (markets.length === 0) return;
 
-            const updates: BatchWhaleTradeResolutionItem[] = [];
-            const conditionCheckCache = new Map<string, MarketResolutionCheck>();
+            const validMarkets = markets.filter(
+                (market) => Boolean(market.conditionId) && market.conditionId !== "0x"
+            );
 
-            for (const [key, val] of cache.entries()) {
-                const cond = key.split(":")[0];
-                if (cond && val.isClosed) {
-                    conditionCheckCache.set(cond, val);
-                }
-            }
-
-            for (const market of markets) {
-                if (!market.conditionId || market.conditionId === "0x") continue;
-                const normCond = market.conditionId.toLowerCase();
-                const normOutcome = (market.outcomeLabel || "Yes").trim().toLowerCase();
-                const cacheKey = `${normCond}:${normOutcome}`;
-
-                let resolution = cache.get(cacheKey);
-                if (!resolution) {
-                    const sameCondClosed = conditionCheckCache.get(normCond);
-                    if (sameCondClosed && sameCondClosed.resolutionType === "WIN_LOSS") {
-                        resolution = sameCondClosed;
-                    } else {
-                        resolution = await this.checkMarketResolution({
+            const checkedMarkets = await mapWithConcurrency(
+                validMarkets,
+                this.concurrency,
+                async (market) => ({
+                    market,
+                    resolution: await this.checkMarketResolution(
+                        {
                             conditionId: market.conditionId,
                             assetAddress: market.assetAddress,
                             outcomeLabel: market.outcomeLabel,
                             marketSlug: market.marketSlug,
-                        });
-                        cache.set(cacheKey, resolution);
-                        if (resolution.isClosed) {
-                            conditionCheckCache.set(normCond, resolution);
-                        }
-                    }
-                }
+                        },
+                        marketCache
+                    ),
+                })
+            );
 
+            const updates: BatchWhaleTradeResolutionItem[] = [];
+            for (const { market, resolution } of checkedMarkets) {
                 if (resolution.isClosed && resolution.resolutionType) {
                     updates.push({
                         conditionId: market.conditionId,
@@ -212,20 +237,27 @@ export class SettlePositionsUseCase {
         }
     }
 
-    private async checkMarketResolution(
-        pos: MarketResolutionTarget
-    ): Promise<MarketResolutionCheck> {
-        let isClosed = false;
-        let resolutionType: "WIN_LOSS" | "CANCELLED" | null = null;
-        let winningOutcome: string | null = null;
-        let payoutPricePerShare: number | undefined;
-        let currentMarketPrice: number | undefined;
-        let resolvedEndDate = pos.endDate;
-        let clobCancelledCandidate: { payoutPricePerShare: number } | null = null;
-        const targetOutcomeLabel = (pos.outcomeLabel || "Yes").trim().toLowerCase();
+    private getCachedRawMarket(
+        pos: MarketResolutionTarget,
+        marketCache: Map<string, Promise<RawMarketSnapshot>>
+    ): Promise<RawMarketSnapshot> {
+        const cacheKey = pos.conditionId.toLowerCase();
+        const cached = marketCache.get(cacheKey);
+        if (cached) {
+            return cached;
+        }
+        const pending = this.fetchRawMarketSnapshot(pos);
+        marketCache.set(cacheKey, pending);
+        return pending;
+    }
 
+    private async fetchRawMarketSnapshot(pos: MarketResolutionTarget): Promise<RawMarketSnapshot> {
         const isHexConditionId = pos.conditionId.startsWith("0x") && pos.conditionId.length >= 64;
         const isTokenIdDecimal = !isHexConditionId && /^\d+$/.test(pos.conditionId);
+
+        let clobData: ClobMarketPayload | null = null;
+        let clobExplicitlyOpen = false;
+        let hasDefinitiveClobWin = false;
 
         // 1. Interrogation CLOB API
         try {
@@ -236,67 +268,28 @@ export class SettlePositionsUseCase {
             const res = await fetch(clobUrl, { signal: AbortSignal.timeout(4000) });
             if (res.ok) {
                 const json = await res.json();
-                const data = (Array.isArray(json?.data) ? json.data[0] : json?.data || json) as {
-                    closed?: boolean;
-                    accepting_orders?: boolean;
-                    end_date_iso?: string;
-                    game_start_time?: string;
-                    tokens?: Array<{ outcome?: string; winner?: boolean; price?: number | string }>;
-                };
-                if (!resolvedEndDate) {
-                    resolvedEndDate = data?.end_date_iso || data?.game_start_time;
-                }
-                if (
-                    data?.closed === true &&
-                    Array.isArray(data?.tokens) &&
-                    data.tokens.length > 0
-                ) {
-                    const winToken = data.tokens.find((t) => t.winner === true);
-                    if (winToken?.outcome) {
-                        isClosed = true;
-                        resolutionType = "WIN_LOSS";
-                        winningOutcome = winToken.outcome;
-                    } else if (
-                        data.accepting_orders === false &&
-                        data.tokens.every((t) => t.winner !== true)
-                    ) {
-                        // Marché fermé sans gagnant (ex: annulé / 50-50 : tokens à price ~0.5)
-                        const numericPrices = data.tokens
-                            .map((t) => Number(t.price))
-                            .filter((p) => Number.isFinite(p));
-                        const allMidSplit =
-                            numericPrices.length === data.tokens.length &&
-                            numericPrices.every((p) => p >= 0.48 && p <= 0.52);
+                clobData = (
+                    Array.isArray(json?.data) ? json.data[0] : json?.data || json
+                ) as ClobMarketPayload;
 
-                        if (allMidSplit) {
-                            const matched = data.tokens.find(
-                                (t) => t.outcome?.trim().toLowerCase() === targetOutcomeLabel
-                            );
-                            const matchedPrice = matched ? Number(matched.price) : 0.5;
-                            clobCancelledCandidate = {
-                                payoutPricePerShare:
-                                    Number.isFinite(matchedPrice) && matchedPrice > 0
-                                        ? matchedPrice
-                                        : 0.5,
-                            };
-                        }
-                    }
-                } else if (Array.isArray(data?.tokens)) {
-                    const matched = data.tokens.find(
-                        (t) => t.outcome?.trim().toLowerCase() === targetOutcomeLabel
-                    );
-                    const p = matched?.price !== undefined ? Number(matched.price) : NaN;
-                    if (Number.isFinite(p) && p > 0 && p < 1) {
-                        currentMarketPrice = p;
-                    }
+                if (clobData?.closed === false) {
+                    clobExplicitlyOpen = true;
+                } else if (
+                    clobData?.closed === true &&
+                    Array.isArray(clobData?.tokens) &&
+                    clobData.tokens.some((t) => t.winner === true && Boolean(t.outcome))
+                ) {
+                    hasDefinitiveClobWin = true;
                 }
             }
         } catch (_err: unknown) {
             // Fallback vers Gamma
         }
 
-        // 2. Fallback / Confirmation Gamma API (avec &closed=true pour inclure les marchés clos/annulés)
-        if (!resolutionType) {
+        // 2. Fallback / Confirmation Gamma API (&closed=true) :
+        // Inutile si le CLOB a déjà confirmé un gagnant OU répondu closed:false (marché actif)
+        let gammaMarket: GammaMarketPayload | null = null;
+        if (!hasDefinitiveClobWin && !clobExplicitlyOpen) {
             try {
                 const effectiveTokenId = isTokenIdDecimal
                     ? pos.conditionId
@@ -317,90 +310,18 @@ export class SettlePositionsUseCase {
                 if (gammaUrl) {
                     const res = await fetch(gammaUrl, { signal: AbortSignal.timeout(4000) });
                     if (res.ok) {
-                        const list = (await res.json()) as Array<{
-                            conditionId?: string;
-                            closed?: boolean;
-                            umaResolutionStatus?: string;
-                            endDate?: string;
-                            endDateIso?: string;
-                            tokens?: Array<{ outcome?: string; winner?: boolean }>;
-                            outcomePrices?: string[] | string;
-                            outcomes?: string[] | string;
-                        }>;
-                        const market = isHexConditionId
+                        const list = (await res.json()) as GammaMarketPayload[];
+                        gammaMarket = isHexConditionId
                             ? Array.isArray(list)
-                                ? list.find(
+                                ? (list.find(
                                       (m) =>
                                           m?.conditionId?.toLowerCase() ===
                                           pos.conditionId.toLowerCase()
-                                  )
-                                : undefined
+                                  ) ?? null)
+                                : null
                             : Array.isArray(list)
-                              ? list[0]
-                              : undefined;
-
-                        if (market) {
-                            if (market.endDate) {
-                                resolvedEndDate = market.endDate;
-                            } else if (!resolvedEndDate && market.endDateIso) {
-                                resolvedEndDate = market.endDateIso;
-                            }
-                            if (market.closed === true) {
-                                const winToken = market.tokens?.find((t) => t.winner === true);
-                                if (winToken?.outcome) {
-                                    isClosed = true;
-                                    resolutionType = "WIN_LOSS";
-                                    winningOutcome = winToken.outcome;
-                                } else {
-                                    const prices =
-                                        typeof market.outcomePrices === "string"
-                                            ? JSON.parse(market.outcomePrices)
-                                            : market.outcomePrices;
-                                    const outcomes =
-                                        typeof market.outcomes === "string"
-                                            ? JSON.parse(market.outcomes)
-                                            : market.outcomes;
-
-                                    if (Array.isArray(prices) && Array.isArray(outcomes)) {
-                                        const numericPrices = prices.map((p: string | number) =>
-                                            Number(p)
-                                        );
-                                        const winIdx = numericPrices.findIndex(
-                                            (p: number) => Number.isFinite(p) && p >= 0.99
-                                        );
-                                        if (winIdx >= 0 && outcomes[winIdx]) {
-                                            isClosed = true;
-                                            resolutionType = "WIN_LOSS";
-                                            winningOutcome = String(outcomes[winIdx]);
-                                        } else if (
-                                            (market.umaResolutionStatus === "resolved" ||
-                                                clobCancelledCandidate !== null) &&
-                                            numericPrices.length > 0 &&
-                                            numericPrices.every(
-                                                (p: number) =>
-                                                    Number.isFinite(p) && p >= 0 && p < 0.99
-                                            )
-                                        ) {
-                                            const posIdx = outcomes.findIndex(
-                                                (o: unknown) =>
-                                                    String(o).trim().toLowerCase() ===
-                                                    targetOutcomeLabel
-                                            );
-                                            const matchedPrice =
-                                                posIdx >= 0 ? numericPrices[posIdx] : undefined;
-                                            isClosed = true;
-                                            resolutionType = "CANCELLED";
-                                            payoutPricePerShare =
-                                                matchedPrice !== undefined &&
-                                                Number.isFinite(matchedPrice)
-                                                    ? matchedPrice
-                                                    : (clobCancelledCandidate?.payoutPricePerShare ??
-                                                      0.5);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                              ? (list[0] ?? null)
+                              : null;
                     }
                 }
             } catch (_err: unknown) {
@@ -408,7 +329,132 @@ export class SettlePositionsUseCase {
             }
         }
 
-        // Si CLOB a clairement indiqué un marché fermé sans gagnant en 50/50 et Gamma n'a pas répondu
+        return { clobData, gammaMarket };
+    }
+
+    private async checkMarketResolution(
+        pos: MarketResolutionTarget,
+        marketCache: Map<string, Promise<RawMarketSnapshot>> = new Map()
+    ): Promise<MarketResolutionCheck> {
+        const { clobData, gammaMarket } = await this.getCachedRawMarket(pos, marketCache);
+
+        let isClosed = false;
+        let resolutionType: "WIN_LOSS" | "CANCELLED" | null = null;
+        let winningOutcome: string | null = null;
+        let payoutPricePerShare: number | undefined;
+        let currentMarketPrice: number | undefined;
+        let resolvedEndDate = pos.endDate;
+        let clobCancelledCandidate: { payoutPricePerShare: number } | null = null;
+        const targetOutcomeLabel = (pos.outcomeLabel || "Yes").trim().toLowerCase();
+
+        // 1. Interprétation de la réponse CLOB
+        if (clobData) {
+            if (!resolvedEndDate) {
+                resolvedEndDate = clobData.end_date_iso || clobData.game_start_time;
+            }
+            if (
+                clobData.closed === true &&
+                Array.isArray(clobData.tokens) &&
+                clobData.tokens.length > 0
+            ) {
+                const winToken = clobData.tokens.find((t) => t.winner === true);
+                if (winToken?.outcome) {
+                    isClosed = true;
+                    resolutionType = "WIN_LOSS";
+                    winningOutcome = winToken.outcome;
+                } else if (
+                    clobData.accepting_orders === false &&
+                    clobData.tokens.every((t) => t.winner !== true)
+                ) {
+                    const numericPrices = clobData.tokens
+                        .map((t) => Number(t.price))
+                        .filter((p) => Number.isFinite(p));
+                    const allMidSplit =
+                        numericPrices.length === clobData.tokens.length &&
+                        numericPrices.every((p) => p >= 0.48 && p <= 0.52);
+
+                    if (allMidSplit) {
+                        const matched = clobData.tokens.find(
+                            (t) => t.outcome?.trim().toLowerCase() === targetOutcomeLabel
+                        );
+                        const matchedPrice = matched ? Number(matched.price) : 0.5;
+                        clobCancelledCandidate = {
+                            payoutPricePerShare:
+                                Number.isFinite(matchedPrice) && matchedPrice > 0
+                                    ? matchedPrice
+                                    : 0.5,
+                        };
+                    }
+                }
+            } else if (Array.isArray(clobData.tokens)) {
+                const matched = clobData.tokens.find(
+                    (t) => t.outcome?.trim().toLowerCase() === targetOutcomeLabel
+                );
+                const p = matched?.price !== undefined ? Number(matched.price) : NaN;
+                if (Number.isFinite(p) && p > 0 && p < 1) {
+                    currentMarketPrice = p;
+                }
+            }
+        }
+
+        // 2. Interprétation de la réponse Gamma
+        if (!resolutionType && gammaMarket) {
+            if (gammaMarket.endDate) {
+                resolvedEndDate = gammaMarket.endDate;
+            } else if (!resolvedEndDate && gammaMarket.endDateIso) {
+                resolvedEndDate = gammaMarket.endDateIso;
+            }
+            if (gammaMarket.closed === true) {
+                const winToken = gammaMarket.tokens?.find((t) => t.winner === true);
+                if (winToken?.outcome) {
+                    isClosed = true;
+                    resolutionType = "WIN_LOSS";
+                    winningOutcome = winToken.outcome;
+                } else {
+                    const prices =
+                        typeof gammaMarket.outcomePrices === "string"
+                            ? JSON.parse(gammaMarket.outcomePrices)
+                            : gammaMarket.outcomePrices;
+                    const outcomes =
+                        typeof gammaMarket.outcomes === "string"
+                            ? JSON.parse(gammaMarket.outcomes)
+                            : gammaMarket.outcomes;
+
+                    if (Array.isArray(prices) && Array.isArray(outcomes)) {
+                        const numericPrices = prices.map((p: string | number) => Number(p));
+                        const winIdx = numericPrices.findIndex(
+                            (p: number) => Number.isFinite(p) && p >= 0.99
+                        );
+                        if (winIdx >= 0 && outcomes[winIdx]) {
+                            isClosed = true;
+                            resolutionType = "WIN_LOSS";
+                            winningOutcome = String(outcomes[winIdx]);
+                        } else if (
+                            (gammaMarket.umaResolutionStatus === "resolved" ||
+                                clobCancelledCandidate !== null) &&
+                            numericPrices.length > 0 &&
+                            numericPrices.every(
+                                (p: number) => Number.isFinite(p) && p >= 0 && p < 0.99
+                            )
+                        ) {
+                            const posIdx = outcomes.findIndex(
+                                (o: unknown) =>
+                                    String(o).trim().toLowerCase() === targetOutcomeLabel
+                            );
+                            const matchedPrice = posIdx >= 0 ? numericPrices[posIdx] : undefined;
+                            isClosed = true;
+                            resolutionType = "CANCELLED";
+                            payoutPricePerShare =
+                                matchedPrice !== undefined && Number.isFinite(matchedPrice)
+                                    ? matchedPrice
+                                    : (clobCancelledCandidate?.payoutPricePerShare ?? 0.5);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Si CLOB a clairement indiqué un marché fermé sans gagnant en 50/50 et Gamma n'a pas répondu
         if (!resolutionType && clobCancelledCandidate) {
             isClosed = true;
             resolutionType = "CANCELLED";

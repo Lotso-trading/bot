@@ -26,13 +26,18 @@ export interface BotRuntimeConfig {
     readonly autoSetupApprovals: boolean;
     readonly defaultSimulatedBalanceUsdc: number;
     readonly pollingIntervalMs: number;
+    readonly enablePolygonRpcTracker: boolean;
 }
 
 export function loadBotConfig(): BotRuntimeConfig {
+    const rawSigType = Number(Deno.env.get("POLYMARKET_SIGNATURE_TYPE"));
+    const rawSimBalance = Number(Deno.env.get("SIMULATED_BALANCE_USDC"));
+    const rawPollingMs = Number(Deno.env.get("POLLING_INTERVAL_MS"));
+
     return {
         polymarketPrivateKey: Deno.env.get("POLYMARKET_PRIVATE_KEY") || "",
         polymarketFunderAddress: Deno.env.get("POLYMARKET_FUNDER_ADDRESS") || undefined,
-        polymarketSignatureType: Number(Deno.env.get("POLYMARKET_SIGNATURE_TYPE")) || 0,
+        polymarketSignatureType: Number.isFinite(rawSigType) ? rawSigType : 0,
         polymarketRelayerUrl:
             Deno.env.get("POLYMARKET_RELAYER_URL") || "https://relayer-v2.polymarket.com",
         polymarketRelayerApiKey: Deno.env.get("POLYMARKET_RELAYER_API_KEY")?.trim() || undefined,
@@ -92,7 +97,10 @@ export function loadBotConfig(): BotRuntimeConfig {
         discordWebhookUrl: Deno.env.get("DISCORD_WEBHOOK_URL") || undefined,
         dryRun: Deno.env.get("DRY_RUN") !== "false",
         autoSetupApprovals: Deno.env.get("AUTO_SETUP_APPROVALS") !== "false",
-        defaultSimulatedBalanceUsdc: Number(Deno.env.get("SIMULATED_BALANCE_USDC")) || 1000.0,
-        pollingIntervalMs: Number(Deno.env.get("POLLING_INTERVAL_MS")) || 500,
+        defaultSimulatedBalanceUsdc:
+            Number.isFinite(rawSimBalance) && rawSimBalance > 0 ? rawSimBalance : 1000.0,
+        pollingIntervalMs:
+            Number.isFinite(rawPollingMs) && rawPollingMs >= 100 ? rawPollingMs : 500,
+        enablePolygonRpcTracker: Deno.env.get("ENABLE_POLYGON_RPC_TRACKER") === "true",
     };
 }

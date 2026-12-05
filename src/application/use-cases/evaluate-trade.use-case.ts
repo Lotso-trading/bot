@@ -10,12 +10,14 @@ export type EvaluationOutcome =
     | { readonly isValid: false; readonly reason: string };
 
 export class EvaluateTradeUseCase {
-    evaluate(
+    /**
+     * Contrôles locaux sans I/O (validité conditionId, exclusion parlays, bornes de cote).
+     */
+    preValidate(
         trade: DetectedTrade,
-        currentMarketPrice: number | null,
         riskConfig: RiskConfig,
         target?: Partial<TargetTrader> | null
-    ): EvaluationOutcome {
+    ): { readonly isValid: true } | { readonly isValid: false; readonly reason: string } {
         // 0. Vérification de validité du conditionId (ne doit pas être une adresse Ethereum de contrat)
         if (
             !trade.conditionId ||
@@ -57,6 +59,20 @@ export class EvaluateTradeUseCase {
                 isValid: false,
                 reason: `COTE_TROP_ELEVEE (Cote: ${trade.price.toFixed(3)} > Max: ${rules.maxPrice.toFixed(3)})`,
             };
+        }
+
+        return { isValid: true };
+    }
+
+    evaluate(
+        trade: DetectedTrade,
+        currentMarketPrice: number | null,
+        riskConfig: RiskConfig,
+        target?: Partial<TargetTrader> | null
+    ): EvaluationOutcome {
+        const preCheck = this.preValidate(trade, riskConfig, target);
+        if (!preCheck.isValid) {
+            return preCheck;
         }
 
         // 2. Si le prix du carnet n'est pas disponible : mode strict ou tolérant

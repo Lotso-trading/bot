@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
-FROM denoland/deno:latest
+FROM denoland/deno:2.9.8
+
+ENV DENO_DIR=/deno-dir
 
 WORKDIR /app
 
@@ -9,7 +11,8 @@ COPY services/bot/ services/bot/
 
 WORKDIR /app/services/bot
 
-# Pré-cache des dépendances Deno via BuildKit secret (aucun token persisté dans les layers)
+# Pré-cache des dépendances Deno via BuildKit secret (aucun token persisté dans les layers),
+# puis attribution des droits à l'utilisateur non-root `deno` pour l'exécution.
 RUN --mount=type=secret,id=github_token \
     sh -ec ' \
         trap "rm -f \"$HOME/.npmrc\"" EXIT; \
@@ -19,7 +22,11 @@ RUN --mount=type=secret,id=github_token \
             exit 1; \
         fi; \
         printf "@lotso-trading:registry=https://npm.pkg.github.com/\n//npm.pkg.github.com/:_authToken=%s\n" "$TOKEN" > "$HOME/.npmrc"; \
-        deno cache --min-dep-age=0 src/main.ts \
+        deno cache --min-dep-age=0 src/main.ts; \
+        mkdir -p /home/deno; \
+        chown -R deno:deno /app /deno-dir /home/deno \
     '
 
-CMD ["deno", "run", "-A", "src/main.ts"]
+USER deno
+
+CMD ["deno", "run", "--cached-only", "--allow-env", "--allow-read=/app,/deno-dir,/tmp", "--allow-net", "--allow-sys=hostname,cpus,networkInterfaces,uid,gid,osRelease,homedir", "src/main.ts"]

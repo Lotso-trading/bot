@@ -8,5 +8,6 @@ export async function bootstrapBot(): Promise<void> {
 if (import.meta.main) {
     bootstrapBot().catch((err: unknown) => {
         console.error("[Bot] Erreur fatale au démarrage:", err);
+        Deno.exit(1);
     });
 }

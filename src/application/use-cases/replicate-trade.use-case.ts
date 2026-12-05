@@ -33,8 +33,10 @@ export class ReplicateTradeUseCase {
     private readonly handleExit = new HandleExitUseCase();
     private readonly lastBuyTimestampByCondition: Map<string, number> = new Map();
     private readonly lastRejectionPersistedAt: Map<string, number> = new Map();
+    private readonly inFlightBuyByCondition: Map<string, Promise<unknown>> = new Map();
     private readonly rejectionThrottleMs = 5 * 60 * 1000;
     private readonly throttledRejectionPrefixes = ["SOLDE_INSUFFISANT", "COOLDOWN_ANTI_RAFALE"];
+    private lastKnownEffectiveBalance: number | undefined;
     // ponytail: in-process promise chain lock for BUY; sufficient for single-process bot
     private buyQueue: Promise<unknown> = Promise.resolve();
 
@@ -44,16 +46,48 @@ export class ReplicateTradeUseCase {
         private readonly notifier: INotifierPort
     ) {}
 
-    private serializeBuy<T>(task: () => Promise<T>): Promise<T> {
+    private serializeBuy<T>(conditionId: string, task: () => Promise<T>): Promise<T> {
         const run = this.buyQueue.then(task, task);
-        this.buyQueue = run.catch(() => {});
+        const settled = run.catch(() => {});
+        this.buyQueue = settled;
+        this.inFlightBuyByCondition.set(conditionId, settled);
+        settled.finally(() => {
+            if (this.inFlightBuyByCondition.get(conditionId) === settled) {
+                this.inFlightBuyByCondition.delete(conditionId);
+            }
+        });
         return run;
+    }
+
+    private dispatchNotification(task: () => Promise<void>): void {
+        Promise.resolve()
+            .then(task)
+            .catch((err: unknown) => {
+                console.warn("[ReplicateTrade] Échec notification asynchrone:", err);
+            });
+    }
+
+    private pruneBuyTimestamps(now: number, maxAgeMs: number): void {
+        if (this.lastBuyTimestampByCondition.size <= 1000) return;
+        for (const [condId, ts] of this.lastBuyTimestampByCondition.entries()) {
+            if (now - ts > maxAgeMs) {
+                this.lastBuyTimestampByCondition.delete(condId);
+            }
+        }
     }
 
     async execute(trade: DetectedTrade, target: TargetTrader): Promise<ExecutedTrade | null> {
         // --- BRANCHE ACHAT (BUY) ---
         if (trade.side === "BUY") {
-            return await this.serializeBuy(() => this.executeBuyOrder(trade, target));
+            return await this.serializeBuy(trade.conditionId, () =>
+                this.executeBuyOrder(trade, target)
+            );
+        }
+
+        // Si un BUY sur le même marché est en cours dans buyQueue, attendre sa persistance avant la vente
+        const pendingSameConditionBuy = this.inFlightBuyByCondition.get(trade.conditionId);
+        if (pendingSameConditionBuy) {
+            await pendingSameConditionBuy;
         }
 
         const config = await this.apiClient.getBotConfig();
@@ -124,16 +158,20 @@ export class ReplicateTradeUseCase {
                 whaleSizeUsdc: executedRaw.whaleSizeUsdc ?? trade.sizeUsdc,
             };
 
-            await this.apiClient.recordTrade(executed);
-            await this.recordWhaleSignal(trade, target, {
-                isDryRun: executed.isDryRun,
-                botAction: "REPLICATED",
-                botTradeId: executed.id,
-                botCostUsdc: executed.costUsdc,
-                botShares: executed.shares,
-                botExecutedPrice: executed.executedPrice,
-            });
-            await this.notifier.sendSellAlert(executed, target, exitDecision.position);
+            await Promise.all([
+                this.apiClient.recordTrade(executed),
+                this.recordWhaleSignal(trade, target, {
+                    isDryRun: executed.isDryRun,
+                    botAction: "REPLICATED",
+                    botTradeId: executed.id,
+                    botCostUsdc: executed.costUsdc,
+                    botShares: executed.shares,
+                    botExecutedPrice: executed.executedPrice,
+                }),
+            ]);
+            this.dispatchNotification(() =>
+                this.notifier.sendSellAlert(executed, target, exitDecision.position)
+            );
             return executed;
         }
 
@@ -171,6 +209,34 @@ export class ReplicateTradeUseCase {
             return null;
         }
 
+        // Validation locale sans I/O (conditionId, parlays, bornes de cote) avant d'interroger API/CLOB
+        const preCheck = this.evaluateTrade.preValidate(trade, config, target);
+        if (!preCheck.isValid) {
+            const earlyBalance = this.lastKnownEffectiveBalance ?? config.simulatedBalanceUsdc ?? 0;
+            const earlyIntended = {
+                ...estimateIntendedOrderUsdc({
+                    config,
+                    target,
+                    effectiveBalanceUsdc: earlyBalance,
+                    referenceCapitalUsdc:
+                        config.maxAllocatedCapitalUsdc && config.maxAllocatedCapitalUsdc > 0
+                            ? config.maxAllocatedCapitalUsdc
+                            : config.simulatedBalanceUsdc,
+                    whaleTradeUsdc: trade.sizeUsdc,
+                    intendedPrice: trade.price,
+                }),
+                intendedPrice: trade.price,
+            };
+            await this.handleRejection(
+                trade,
+                target,
+                preCheck.reason,
+                config.dryRun,
+                earlyIntended
+            );
+            return null;
+        }
+
         const [allPositions, rawWalletBalance, metrics] = await Promise.all([
             this.apiClient.getAllOpenPositions(),
             this.executor.getAvailableBalanceUsdc(),
@@ -190,6 +256,7 @@ export class ReplicateTradeUseCase {
             allPositions,
             metrics
         );
+        this.lastKnownEffectiveBalance = effectiveBalance;
 
         const buildIntendedSnapshot = (intendedPrice = trade.price) => ({
             ...estimateIntendedOrderUsdc({
@@ -260,7 +327,12 @@ export class ReplicateTradeUseCase {
         }
 
         const priceTokenId = trade.assetAddress || trade.conditionId;
-        const currentPrice = await this.executor.getCurrentBestPrice(priceTokenId, "BUY");
+        const [currentPrice, alreadyExecuted] = await Promise.all([
+            this.executor.getCurrentBestPrice(priceTokenId, "BUY"),
+            !config.dryRun && this.apiClient.hasExecutedTrade
+                ? this.apiClient.hasExecutedTrade(trade.id, trade.transactionHash)
+                : Promise.resolve(false),
+        ]);
         const evaluation = this.evaluateTrade.evaluate(trade, currentPrice, config, target);
 
         if (!evaluation.isValid) {
@@ -274,17 +346,11 @@ export class ReplicateTradeUseCase {
             return null;
         }
 
-        if (!config.dryRun && this.apiClient.hasExecutedTrade) {
-            const alreadyExecuted = await this.apiClient.hasExecutedTrade(
-                trade.id,
-                trade.transactionHash
+        if (alreadyExecuted) {
+            console.log(
+                `[ReplicateTrade] Anti-doublon DB : trade ${trade.id} déjà exécuté, achat ignoré pour ${target.alias}.`
             );
-            if (alreadyExecuted) {
-                console.log(
-                    `[ReplicateTrade] Anti-doublon DB : trade ${trade.id} déjà exécuté, achat ignoré pour ${target.alias}.`
-                );
-                return null;
-            }
+            return null;
         }
 
         const allocatedSizeUsdc = simulation.finalOrderUsdc;
@@ -298,6 +364,7 @@ export class ReplicateTradeUseCase {
                 maxSlippagePercent: config.maxSlippagePercent,
                 targetPrice: trade.price,
                 orderType: "FAK",
+                ...(currentPrice !== null ? { currentMarketPrice: currentPrice } : {}),
             });
         } catch (err: unknown) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -318,17 +385,24 @@ export class ReplicateTradeUseCase {
             whaleShares: executedRaw.whaleShares ?? trade.sizeShares,
             whaleSizeUsdc: executedRaw.whaleSizeUsdc ?? trade.sizeUsdc,
         };
-        this.lastBuyTimestampByCondition.set(trade.conditionId, Date.now());
-        await this.apiClient.recordTrade(executed);
-        await this.recordWhaleSignal(trade, target, {
-            isDryRun: executed.isDryRun,
-            botAction: "REPLICATED",
-            botTradeId: executed.id,
-            botCostUsdc: executed.costUsdc,
-            botShares: executed.shares,
-            botExecutedPrice: executed.executedPrice,
-        });
-        await this.notifier.sendBuyAlert(executed, target);
+        const now = Date.now();
+        this.lastBuyTimestampByCondition.set(trade.conditionId, now);
+        this.pruneBuyTimestamps(
+            now,
+            Math.max(this.rejectionThrottleMs, (config.buyCooldownSeconds ?? 60) * 1000)
+        );
+        await Promise.all([
+            this.apiClient.recordTrade(executed),
+            this.recordWhaleSignal(trade, target, {
+                isDryRun: executed.isDryRun,
+                botAction: "REPLICATED",
+                botTradeId: executed.id,
+                botCostUsdc: executed.costUsdc,
+                botShares: executed.shares,
+                botExecutedPrice: executed.executedPrice,
+            }),
+        ]);
+        this.dispatchNotification(() => this.notifier.sendBuyAlert(executed, target));
         return executed;
     }
 
@@ -484,8 +558,7 @@ export class ReplicateTradeUseCase {
             }
         }
 
-        // Chaque trade baleine rejeté est conservé dans whale_trades (même sous throttle)
-        await this.recordWhaleSignal(trade, target, {
+        const signalPromise = this.recordWhaleSignal(trade, target, {
             isDryRun,
             botAction: "REJECTED",
             botTradeId: isThrottled ? undefined : rejectedTradeId,
@@ -497,6 +570,7 @@ export class ReplicateTradeUseCase {
         });
 
         if (isThrottled) {
+            await signalPromise;
             return;
         }
 
@@ -529,7 +603,7 @@ export class ReplicateTradeUseCase {
             executedAt: now,
         };
 
-        await this.apiClient.recordTrade(rejectedTrade);
-        await this.notifier.sendRejectionAlert(trade, target, reason);
+        await Promise.all([signalPromise, this.apiClient.recordTrade(rejectedTrade)]);
+        this.dispatchNotification(() => this.notifier.sendRejectionAlert(trade, target, reason));
     }
 }

@@ -4,7 +4,14 @@ import {
     type TargetTrader,
 } from "@lotso-trading/shared";
 import axios from "axios";
+import { mapWithConcurrency } from "../../common/async-pool.ts";
 import type { ITrackerPort, OnTradeCallback } from "../../domain/ports/tracker.port.ts";
+
+interface TargetPollResult {
+    readonly key: string;
+    readonly maxTimestamp: number;
+    readonly trades: DetectedTrade[];
+}
 
 export class PolymarketApiTrackerAdapter implements ITrackerPort {
     private targets: TargetTrader[] = [];
@@ -15,7 +22,8 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
     constructor(
         private readonly dataApiUrl: string,
         private readonly intervalMs = 500,
-        private readonly lookbackMs = 0
+        private readonly lookbackMs = 0,
+        private readonly concurrency = 5
     ) {}
 
     private targetKey(target: TargetTrader): string {
@@ -45,10 +53,10 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
         this.isRunning = true;
 
         console.log(
-            `[ApiTracker] Démarrage du tracking sur ${this.targets.length} cible(s) (polling ${this.intervalMs}ms)`
+            `[ApiTracker] Démarrage du tracking sur ${this.targets.length} cible(s) (polling ${this.intervalMs}ms, concurrence ${this.concurrency})`
         );
 
-        this.runLoop(onTrade);
+        await this.runLoop(onTrade);
     }
 
     updateTargets(targets: TargetTrader[]): void {
@@ -70,8 +78,20 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
         if (!this.isRunning) return;
 
         try {
-            for (const target of this.targets) {
-                await this.checkTargetActivity(target, onTrade);
+            const targetsSnapshot = this.targets;
+            const results = await mapWithConcurrency(targetsSnapshot, this.concurrency, (target) =>
+                this.fetchFreshTargetActivity(target)
+            );
+
+            for (const result of results) {
+                if (!this.isRunning) break;
+                if (!result || result.trades.length === 0) continue;
+
+                this.lastCheckedByTarget.set(result.key, result.maxTimestamp);
+                for (const detected of result.trades) {
+                    if (!this.isRunning) break;
+                    await onTrade(detected);
+                }
             }
         } catch (err: unknown) {
             console.warn("[ApiTracker] Erreur dans la boucle de polling:", err);
@@ -82,10 +102,7 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
         }
     }
 
-    private async checkTargetActivity(
-        target: TargetTrader,
-        onTrade: OnTradeCallback
-    ): Promise<void> {
+    private async fetchFreshTargetActivity(target: TargetTrader): Promise<TargetPollResult | null> {
         try {
             const address = target.proxyAddress || target.address;
             const baseUrl = this.dataApiUrl.includes("/v2")
@@ -107,7 +124,7 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
                   ? (res.data as { data: unknown[] }).data
                   : [];
 
-            if (!rawItems || rawItems.length === 0) return;
+            if (!rawItems || rawItems.length === 0) return null;
 
             const key = this.targetKey(target);
             const lastChecked =
@@ -116,6 +133,13 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
             let maxTimestamp = lastChecked;
 
             for (const item of rawItems) {
+                // Pré-filtrage sur le timestamp brut avant Zod.safeParse pour éviter de parser l'historique déjà traité
+                const rawTs = (item as { timestamp?: unknown } | null)?.timestamp;
+                if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
+                    const preTsMs = rawTs < 10_000_000_000 ? rawTs * 1000 : rawTs;
+                    if (preTsMs <= lastChecked) continue;
+                }
+
                 const parsed = PolymarketRawActivityTradeSchema.safeParse(item);
                 if (!parsed.success) continue;
 
@@ -205,17 +229,14 @@ export class PolymarketApiTrackerAdapter implements ITrackerPort {
                 }
             }
 
-            if (freshTrades.length === 0) return;
+            if (freshTrades.length === 0) return null;
 
-            // Traitement chronologique (du plus ancien au plus récent) puis avance du curseur cible
+            // Traitement chronologique (du plus ancien au plus récent)
             freshTrades.sort((a, b) => a.detectedAt - b.detectedAt);
-            this.lastCheckedByTarget.set(key, maxTimestamp);
-
-            for (const detected of freshTrades) {
-                await onTrade(detected);
-            }
+            return { key, maxTimestamp, trades: freshTrades };
         } catch (_err: unknown) {
             // Échec temporaire ignoré (rate limit ou réseau)
+            return null;
         }
     }
 }

@@ -47,6 +47,9 @@ function toBigIntAllowance(value: bigint | string): bigint {
 export class PolymarketClobAdapter implements IExecutorPort {
     private clientPromise: Promise<SecureClientLike> | null = null;
     private readonly redeemer: PolymarketRedeemerAdapter;
+    private cachedCollateralBalance: { value: number; fetchedAt: number } | null = null;
+    private collateralBalanceInFlight: Promise<number> | null = null;
+    private readonly balanceCacheTtlMs = 5_000;
 
     constructor(
         _host: string,
@@ -113,34 +116,61 @@ export class PolymarketClobAdapter implements IExecutorPort {
         return tradeOrPosition.conditionId;
     }
 
+    invalidateBalanceCache(): void {
+        this.cachedCollateralBalance = null;
+    }
+
     async ensureApprovals(): Promise<void> {
+        this.invalidateBalanceCache();
         await this.redeemer.ensureTradingApprovals();
     }
 
-    async getAvailableBalanceUsdc(): Promise<number> {
-        try {
-            const client = await this.getClient();
-            const bal = await this.fetchBalance(client, {
-                assetType: AssetType.COLLATERAL,
-            });
-            const rawBalance = Number(bal.balance);
-            const balanceUsdc = Number.isFinite(rawBalance) ? rawBalance / 1e6 : 0;
-
-            const hasAllowance = Object.values(bal.allowances ?? {}).some(
-                (val) => toBigIntAllowance(val) > 0n
-            );
-
-            if (!hasAllowance && balanceUsdc > 0) {
-                console.warn(
-                    `[ClobAdapter] ATTENTION : Solde Cash disponible ${balanceUsdc.toFixed(2)} pUSD mais ALLOWANCE CLOB V2 = 0 ! Exécutez setupTradingApprovals() (--approve) avant d'envoyer des ordres réels.`
-                );
-            }
-
-            return roundUsdcCents(balanceUsdc);
-        } catch (err: unknown) {
-            console.warn("[ClobAdapter] Impossible de lire le solde CLOB:", err);
-            return 0;
+    async getAvailableBalanceUsdc(forceRefresh = false): Promise<number> {
+        const now = Date.now();
+        if (
+            !forceRefresh &&
+            this.cachedCollateralBalance &&
+            now - this.cachedCollateralBalance.fetchedAt < this.balanceCacheTtlMs
+        ) {
+            return this.cachedCollateralBalance.value;
         }
+
+        if (this.collateralBalanceInFlight) {
+            return await this.collateralBalanceInFlight;
+        }
+
+        const pending = (async (): Promise<number> => {
+            try {
+                const client = await this.getClient();
+                const bal = await this.fetchBalance(client, {
+                    assetType: AssetType.COLLATERAL,
+                });
+                const rawBalance = Number(bal.balance);
+                const balanceUsdc = Number.isFinite(rawBalance) ? rawBalance / 1e6 : 0;
+
+                const hasAllowance = Object.values(bal.allowances ?? {}).some(
+                    (val) => toBigIntAllowance(val) > 0n
+                );
+
+                if (!hasAllowance && balanceUsdc > 0) {
+                    console.warn(
+                        `[ClobAdapter] ATTENTION : Solde Cash disponible ${balanceUsdc.toFixed(2)} pUSD mais ALLOWANCE CLOB V2 = 0 ! Exécutez setupTradingApprovals() (--approve) avant d'envoyer des ordres réels.`
+                    );
+                }
+
+                const rounded = roundUsdcCents(balanceUsdc);
+                this.cachedCollateralBalance = { value: rounded, fetchedAt: Date.now() };
+                return rounded;
+            } catch (err: unknown) {
+                console.warn("[ClobAdapter] Impossible de lire le solde CLOB:", err);
+                return this.cachedCollateralBalance?.value ?? 0;
+            } finally {
+                this.collateralBalanceInFlight = null;
+            }
+        })();
+
+        this.collateralBalanceInFlight = pending;
+        return await pending;
     }
 
     async getCurrentBestPrice(conditionId: string, side: "BUY" | "SELL"): Promise<number | null> {
@@ -220,6 +250,7 @@ export class PolymarketClobAdapter implements IExecutorPort {
             ...(maxPrice !== undefined ? { maxPrice } : {}),
             orderType,
         });
+        this.invalidateBalanceCache();
 
         if (!response.ok) {
             throw new Error(
@@ -321,6 +352,7 @@ export class PolymarketClobAdapter implements IExecutorPort {
             ...(minPrice !== undefined ? { minPrice } : {}),
             orderType,
         });
+        this.invalidateBalanceCache();
 
         if (!response.ok) {
             throw new Error(
@@ -375,6 +407,8 @@ export class PolymarketClobAdapter implements IExecutorPort {
     }
 
     async redeemWinningPosition(conditionId: string): Promise<string> {
-        return await this.redeemer.redeemWinningPosition(conditionId);
+        const txHash = await this.redeemer.redeemWinningPosition(conditionId);
+        this.invalidateBalanceCache();
+        return txHash;
     }
 }

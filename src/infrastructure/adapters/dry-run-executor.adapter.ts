@@ -1,6 +1,6 @@
 import type { DetectedTrade, ExecutedTrade, OpenPosition } from "@lotso-trading/shared";
 import axios from "axios";
-import type { IExecutorPort } from "../../domain/ports/executor.port.ts";
+import type { ExecutionOptions, IExecutorPort } from "../../domain/ports/executor.port.ts";
 
 export class DryRunExecutorAdapter implements IExecutorPort {
     private simulatedBalanceUsdc: number;
@@ -59,9 +59,16 @@ export class DryRunExecutorAdapter implements IExecutorPort {
         return null;
     }
 
-    async executeBuy(trade: DetectedTrade, sizeUsdc: number): Promise<ExecutedTrade> {
+    async executeBuy(
+        trade: DetectedTrade,
+        sizeUsdc: number,
+        options?: ExecutionOptions
+    ): Promise<ExecutedTrade> {
         const priceTokenId = trade.assetAddress || trade.conditionId;
-        const marketPrice = (await this.getCurrentBestPrice(priceTokenId, "BUY")) ?? trade.price;
+        const marketPrice =
+            options?.currentMarketPrice ??
+            (await this.getCurrentBestPrice(priceTokenId, "BUY")) ??
+            trade.price;
         // Simulation d'un micro-slippage de marché (0.2%)
         const executedPrice = Math.min(0.99, marketPrice * 1.002);
         const shares = Math.floor((sizeUsdc / executedPrice) * 100) / 100;

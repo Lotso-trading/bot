@@ -15,11 +15,44 @@ import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
 export class ApiBackendClientAdapter implements IApiClientPort {
     private lastKnownPositions: OpenPosition[] = [];
     private lastKnownTargets: TargetTrader[] = [];
+    private cachedBotConfig: { value: RiskConfig; fetchedAt: number } | null = null;
+    private wsConfigSynced = false;
+    private targetsInFlight: Promise<TargetTrader[]> | null = null;
+    private configInFlight: Promise<RiskConfig> | null = null;
+    private positionsInFlight: Promise<OpenPosition[]> | null = null;
+    private metricsInFlight: Promise<{
+        realizedPnlUsdc: number;
+        dailyRealizedPnlUsdc?: number;
+        peakRealizedPnlUsdc?: number;
+        availableCashUsdc?: number;
+        initialCapitalUsdc?: number;
+        totalSettledPayoutUsdc?: number;
+    } | null> | null = null;
 
     constructor(
         private readonly baseUrl: string,
-        private readonly botApiKey?: string
+        private readonly botApiKey?: string,
+        private readonly configCacheTtlMs = 5_000,
+        private readonly wsConfigCacheTtlMs = 60_000
     ) {}
+
+    setWsConnected(connected: boolean): void {
+        this.wsConfigSynced = connected;
+        if (!connected) {
+            this.invalidateBotConfigCache();
+        }
+    }
+
+    setCachedBotConfig(config: RiskConfig, wsLive = true): void {
+        this.cachedBotConfig = { value: config, fetchedAt: Date.now() };
+        if (wsLive) {
+            this.wsConfigSynced = true;
+        }
+    }
+
+    invalidateBotConfigCache(): void {
+        this.cachedBotConfig = null;
+    }
 
     private buildRequestConfig(config: AxiosRequestConfig = {}): AxiosRequestConfig {
         if (!this.botApiKey) {
@@ -35,45 +68,83 @@ export class ApiBackendClientAdapter implements IApiClientPort {
     }
 
     async getActiveTargets(): Promise<TargetTrader[]> {
-        try {
-            const res = await axios.get<{ success: boolean; data: TargetTrader[] }>(
-                `${this.baseUrl}/api/targets`,
-                this.buildRequestConfig({ timeout: 5000 })
-            );
-            if (res.data?.success && Array.isArray(res.data.data)) {
-                this.lastKnownTargets = res.data.data.filter((t) => t.enabled);
-                return this.lastKnownTargets;
-            }
-            return this.lastKnownTargets;
-        } catch (err: unknown) {
-            console.warn(
-                "[ApiClient] Impossible de récupérer les cibles depuis l'API (utilisation du cache):",
-                err instanceof Error ? err.message : String(err)
-            );
-            return this.lastKnownTargets;
+        if (this.targetsInFlight) {
+            return await this.targetsInFlight;
         }
+
+        const pending = (async (): Promise<TargetTrader[]> => {
+            try {
+                const res = await axios.get<{ success: boolean; data: TargetTrader[] }>(
+                    `${this.baseUrl}/api/targets`,
+                    this.buildRequestConfig({ timeout: 5000 })
+                );
+                if (res.data?.success && Array.isArray(res.data.data)) {
+                    this.lastKnownTargets = res.data.data.filter((t) => t.enabled);
+                    return this.lastKnownTargets;
+                }
+                return this.lastKnownTargets;
+            } catch (err: unknown) {
+                console.warn(
+                    "[ApiClient] Impossible de récupérer les cibles depuis l'API (utilisation du cache):",
+                    err instanceof Error ? err.message : String(err)
+                );
+                return this.lastKnownTargets;
+            } finally {
+                this.targetsInFlight = null;
+            }
+        })();
+
+        this.targetsInFlight = pending;
+        return await pending;
     }
 
-    async getBotConfig(): Promise<RiskConfig> {
-        try {
-            const res = await axios.get<{
-                success: boolean;
-                data: RiskConfig;
-            }>(`${this.baseUrl}/api/config`, this.buildRequestConfig({ timeout: 5000 }));
-            if (res.data?.success && res.data.data) {
-                return res.data.data;
-            }
-        } catch (err: unknown) {
-            console.warn(
-                "[ApiClient] Impossible de récupérer la config depuis l'API, utilisation du fallback:",
-                err
-            );
+    async getBotConfig(forceRefresh = false): Promise<RiskConfig> {
+        const effectiveTtlMs = this.wsConfigSynced
+            ? this.wsConfigCacheTtlMs
+            : this.configCacheTtlMs;
+        if (
+            !forceRefresh &&
+            this.cachedBotConfig &&
+            Date.now() - this.cachedBotConfig.fetchedAt < effectiveTtlMs
+        ) {
+            return this.cachedBotConfig.value;
         }
 
-        return {
-            ...DEFAULT_RISK_CONFIG,
-            isBotOnline: true,
-        };
+        if (!forceRefresh && this.configInFlight) {
+            return await this.configInFlight;
+        }
+
+        const pending = (async (): Promise<RiskConfig> => {
+            try {
+                const res = await axios.get<{
+                    success: boolean;
+                    data: RiskConfig;
+                }>(`${this.baseUrl}/api/config`, this.buildRequestConfig({ timeout: 5000 }));
+                if (res.data?.success && res.data.data) {
+                    this.cachedBotConfig = { value: res.data.data, fetchedAt: Date.now() };
+                    return res.data.data;
+                }
+            } catch (err: unknown) {
+                console.warn(
+                    "[ApiClient] Impossible de récupérer la config depuis l'API, utilisation du fallback:",
+                    err
+                );
+            } finally {
+                this.configInFlight = null;
+            }
+
+            if (this.cachedBotConfig) {
+                return this.cachedBotConfig.value;
+            }
+
+            return {
+                ...DEFAULT_RISK_CONFIG,
+                isBotOnline: true,
+            };
+        })();
+
+        this.configInFlight = pending;
+        return await pending;
     }
 
     async sendHeartbeat(
@@ -115,23 +186,34 @@ export class ApiBackendClientAdapter implements IApiClientPort {
     }
 
     async getAllOpenPositions(): Promise<OpenPosition[]> {
-        try {
-            const res = await axios.get<{ success: boolean; data: OpenPosition[] }>(
-                `${this.baseUrl}/api/positions`,
-                this.buildRequestConfig({ timeout: 5000 })
-            );
-            if (res.data?.success && Array.isArray(res.data.data)) {
-                this.lastKnownPositions = res.data.data;
-                return res.data.data;
-            }
-            return this.lastKnownPositions;
-        } catch (err: unknown) {
-            console.warn(
-                "[ApiClient] Échec de récupération des positions ouvertes (utilisation du cache de sécurité):",
-                err instanceof Error ? err.message : String(err)
-            );
-            return this.lastKnownPositions;
+        if (this.positionsInFlight) {
+            return await this.positionsInFlight;
         }
+
+        const pending = (async (): Promise<OpenPosition[]> => {
+            try {
+                const res = await axios.get<{ success: boolean; data: OpenPosition[] }>(
+                    `${this.baseUrl}/api/positions`,
+                    this.buildRequestConfig({ timeout: 5000 })
+                );
+                if (res.data?.success && Array.isArray(res.data.data)) {
+                    this.lastKnownPositions = res.data.data;
+                    return res.data.data;
+                }
+                return this.lastKnownPositions;
+            } catch (err: unknown) {
+                console.warn(
+                    "[ApiClient] Échec de récupération des positions ouvertes (utilisation du cache de sécurité):",
+                    err instanceof Error ? err.message : String(err)
+                );
+                return this.lastKnownPositions;
+            } finally {
+                this.positionsInFlight = null;
+            }
+        })();
+
+        this.positionsInFlight = pending;
+        return await pending;
     }
 
     async getOpenPosition(conditionId: string): Promise<OpenPosition | null> {
@@ -147,25 +229,36 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         initialCapitalUsdc?: number;
         totalSettledPayoutUsdc?: number;
     } | null> {
-        try {
-            const res = await axios.get<{
-                success: boolean;
-                data?: {
-                    realizedPnlUsdc: number;
-                    dailyRealizedPnlUsdc?: number;
-                    peakRealizedPnlUsdc?: number;
-                    availableCashUsdc?: number;
-                    initialCapitalUsdc?: number;
-                    totalSettledPayoutUsdc?: number;
-                };
-            }>(`${this.baseUrl}/api/metrics`, this.buildRequestConfig({ timeout: 5000 }));
-            if (res.data?.success && res.data.data) {
-                return res.data.data;
-            }
-            return null;
-        } catch (_err: unknown) {
-            return null;
+        if (this.metricsInFlight) {
+            return await this.metricsInFlight;
         }
+
+        const pending = (async () => {
+            try {
+                const res = await axios.get<{
+                    success: boolean;
+                    data?: {
+                        realizedPnlUsdc: number;
+                        dailyRealizedPnlUsdc?: number;
+                        peakRealizedPnlUsdc?: number;
+                        availableCashUsdc?: number;
+                        initialCapitalUsdc?: number;
+                        totalSettledPayoutUsdc?: number;
+                    };
+                }>(`${this.baseUrl}/api/metrics`, this.buildRequestConfig({ timeout: 5000 }));
+                if (res.data?.success && res.data.data) {
+                    return res.data.data;
+                }
+                return null;
+            } catch (_err: unknown) {
+                return null;
+            } finally {
+                this.metricsInFlight = null;
+            }
+        })();
+
+        this.metricsInFlight = pending;
+        return await pending;
     }
 
     async hasExecutedTrade(detectedTradeId: string, transactionHash?: string): Promise<boolean> {

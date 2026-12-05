@@ -4,6 +4,7 @@ export interface ExecutionOptions {
     maxSlippagePercent?: number;
     targetPrice?: number;
     orderType?: "FAK" | "FOK";
+    currentMarketPrice?: number;
 }
 
 export interface IExecutorPort {
@@ -19,7 +20,7 @@ export interface IExecutorPort {
         targetAddress: string,
         options?: ExecutionOptions
     ): Promise<ExecutedTrade>;
-    getAvailableBalanceUsdc(): Promise<number>;
+    getAvailableBalanceUsdc(forceRefresh?: boolean): Promise<number>;
     getCurrentBestPrice(conditionId: string, side: "BUY" | "SELL"): Promise<number | null>;
     redeemWinningPosition?(conditionId: string): Promise<string>;
     ensureApprovals?(): Promise<void>;

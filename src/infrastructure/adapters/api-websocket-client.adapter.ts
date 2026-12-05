@@ -20,7 +20,9 @@ export class ApiWebSocketClientAdapter {
     private socket: WsClient | null = null;
     private isRunning = false;
     private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    private reconnectAttempts = 0;
     private connectCallbacks: Set<ConnectCallback> = new Set();
+    private disconnectCallbacks: Set<ConnectCallback> = new Set();
     private targetChangeCallbacks: Set<TargetChangeCallback> = new Set();
     private configChangeCallbacks: Set<ConfigChangeCallback> = new Set();
     private positionClosedCallbacks: Set<PositionClosedCallback> = new Set();
@@ -59,6 +61,7 @@ export class ApiWebSocketClientAdapter {
             this.socket = new WsClient(url, wsOptions);
 
             this.socket.on("open", () => {
+                this.reconnectAttempts = 0;
                 console.log(`[BotWsClient] Connecté au flux temps réel de l'API (${url})`);
                 try {
                     this.socket?.send(
@@ -121,11 +124,15 @@ export class ApiWebSocketClientAdapter {
 
             this.socket.on("close", () => {
                 this.socket = null;
+                for (const cb of this.disconnectCallbacks) {
+                    Promise.resolve(cb()).catch(() => {});
+                }
                 if (this.isRunning) {
+                    const delayMs = this.computeReconnectDelayMs();
                     console.log(
-                        "[BotWsClient] Connexion perdue, tentative de reconnexion dans 3s..."
+                        `[BotWsClient] Connexion perdue, tentative de reconnexion dans ${(delayMs / 1000).toFixed(1)}s...`
                     );
-                    this.scheduleReconnect();
+                    this.scheduleReconnect(delayMs);
                 }
             });
 
@@ -145,6 +152,13 @@ export class ApiWebSocketClientAdapter {
         this.connectCallbacks.add(callback);
         return () => {
             this.connectCallbacks.delete(callback);
+        };
+    }
+
+    onDisconnect(callback: ConnectCallback): () => void {
+        this.disconnectCallbacks.add(callback);
+        return () => {
+            this.disconnectCallbacks.delete(callback);
         };
     }
 
@@ -193,11 +207,17 @@ export class ApiWebSocketClientAdapter {
         console.log("[BotWsClient] Déconnexion du client WebSocket");
     }
 
-    private scheduleReconnect(): void {
+    private computeReconnectDelayMs(): number {
+        const delay = Math.min(30_000, 3_000 * 2 ** this.reconnectAttempts);
+        this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 10);
+        return delay;
+    }
+
+    private scheduleReconnect(delayMs = this.computeReconnectDelayMs()): void {
         if (this.reconnectTimer !== null || !this.isRunning) return;
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = null;
             this.initSocket();
-        }, 3000);
+        }, delayMs);
     }
 }

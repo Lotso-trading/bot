@@ -63,7 +63,14 @@ export class BotRunner {
     private tracker: HybridTrackerAdapter | null = null;
     private targetMap: Map<string, TargetTrader> = new Map();
     private wsClient: ApiWebSocketClientAdapter | null = null;
-    private autoRedeemInterval: ReturnType<typeof setInterval> | null = null;
+    private autoRedeemTimer: ReturnType<typeof setTimeout> | null = null;
+    private isReconciling = false;
+    private reconcileRequestedAgain = false;
+    private targetSyncPromise: Promise<void> | null = null;
+    private targetSyncDirty = false;
+    private lastTargetsSyncAt = 0;
+    private lastHeartbeatAt = 0;
+    private readonly inFlightTradeTasks = new Set<Promise<void>>();
 
     constructor() {
         this.config = loadBotConfig();
@@ -120,11 +127,11 @@ export class BotRunner {
                   this.config.polygonRpcUrl
               );
 
-        const syncLiveHeartbeat = async (): Promise<void> => {
+        const syncLiveHeartbeat = async (forceRefresh = false): Promise<void> => {
             let liveBalanceUsdc: number | undefined;
             if (!this.config.dryRun) {
                 try {
-                    liveBalanceUsdc = await executor.getAvailableBalanceUsdc();
+                    liveBalanceUsdc = await executor.getAvailableBalanceUsdc(forceRefresh);
                 } catch (err: unknown) {
                     console.warn(
                         "[BotRunner] Impossible de synchroniser le solde pUSD Live:",
@@ -132,6 +139,7 @@ export class BotRunner {
                     );
                 }
             }
+            this.lastHeartbeatAt = Date.now();
             await apiClient.sendHeartbeat(botVersion, this.config.dryRun, liveBalanceUsdc);
         };
 
@@ -146,7 +154,7 @@ export class BotRunner {
             }
         }
 
-        await syncLiveHeartbeat();
+        await syncLiveHeartbeat(true);
 
         // Connexion WebSocket persistante à l'API pour les événements temps réel & présence
         this.wsClient = new ApiWebSocketClientAdapter(
@@ -156,10 +164,25 @@ export class BotRunner {
             this.config.botInternalApiKey
         );
 
-        // Resynchronisation des cibles + heartbeat à chaque connexion/reconnexion WebSocket
+        // Resynchronisation des cibles + config + heartbeat à chaque (re)connexion WebSocket
         this.wsClient.onConnect(async () => {
-            await syncLiveHeartbeat();
-            await this.syncTargets(apiClient);
+            apiClient.setWsConnected(true);
+            const now = Date.now();
+            if (now - this.lastHeartbeatAt > 5_000) {
+                await syncLiveHeartbeat(false);
+            }
+            if (now - this.lastTargetsSyncAt > 5_000) {
+                await this.syncTargets(apiClient);
+            }
+        });
+
+        this.wsClient.onDisconnect(() => {
+            apiClient.setWsConnected(false);
+        });
+
+        // Mise à jour instantanée du cache RiskConfig poussée par l'API (zéro polling config par trade)
+        this.wsClient.onConfigChange((updatedConfig) => {
+            apiClient.setCachedBotConfig(updatedConfig, true);
         });
 
         // Réaction instantanée (0 ms) dès qu'une cible est créée, modifiée ou supprimée
@@ -202,10 +225,25 @@ export class BotRunner {
             }
         });
 
-        // Boucle de réconciliation périodique (toutes les 60s) & sur commande WS dashboard :
+        // Boucle de réconciliation périodique (60s non chevauchante) & sur commande WS dashboard :
         // Le Bot vérifie lui-même les marchés résolus sur Polymarket puis persiste via l'API et rattrape les rachats en attente.
+        const scheduleNextReconcile = () => {
+            if (!this.isRunning) return;
+            if (this.autoRedeemTimer !== null) {
+                clearTimeout(this.autoRedeemTimer);
+            }
+            this.autoRedeemTimer = setTimeout(() => {
+                void reconcileAutoRedeem();
+            }, 60_000);
+        };
+
         const reconcileAutoRedeem = async () => {
             if (!this.isRunning) return;
+            if (this.isReconciling) {
+                this.reconcileRequestedAgain = true;
+                return;
+            }
+            this.isReconciling = true;
             try {
                 if (this.targetMap.size === 0) {
                     await this.syncTargets(apiClient);
@@ -216,10 +254,18 @@ export class BotRunner {
                     await autoRedeemUseCase.redeemAllPending();
                 }
                 if (!this.config.dryRun) {
-                    await syncLiveHeartbeat();
+                    await syncLiveHeartbeat(false);
                 }
             } catch (err: unknown) {
                 console.warn("[BotRunner] Erreur lors de la réconciliation Auto-Redeem:", err);
+            } finally {
+                this.isReconciling = false;
+                if (this.reconcileRequestedAgain && this.isRunning) {
+                    this.reconcileRequestedAgain = false;
+                    void reconcileAutoRedeem();
+                } else {
+                    scheduleNextReconcile();
+                }
             }
         };
 
@@ -227,47 +273,59 @@ export class BotRunner {
             await reconcileAutoRedeem();
         });
 
-        // Exécution initiale puis périodique
-        reconcileAutoRedeem();
-        this.autoRedeemInterval = setInterval(reconcileAutoRedeem, 60_000);
+        // Exécution initiale puis planification récursive
+        void reconcileAutoRedeem();
 
         // Initialisation des trackers
         const apiTracker = new PolymarketApiTrackerAdapter(
             this.config.polymarketDataApiUrl,
             this.config.pollingIntervalMs
         );
-        const polygonTracker = new PolygonRpcTrackerAdapter(
-            this.config.polygonRpcUrl,
-            this.config.ctfExchangeAddress,
-            this.config.polygonWsRpcUrl
-        );
+        const polygonTracker = this.config.enablePolygonRpcTracker
+            ? new PolygonRpcTrackerAdapter(
+                  this.config.polygonRpcUrl,
+                  this.config.ctfExchangeAddress,
+                  this.config.polygonWsRpcUrl
+              )
+            : null;
 
         this.tracker = new HybridTrackerAdapter(apiTracker, polygonTracker);
 
-        // Chargement initial des cibles depuis l'API
-        await this.refreshTargets(apiClient);
+        // Chargement initial des cibles + préchauffage du cache config avant le démarrage des trackers
+        await Promise.all([this.refreshTargets(apiClient), apiClient.getBotConfig()]);
 
-        // Callback déclenché à chaque détection de trade
-        const onTradeDetected = async (trade: DetectedTrade): Promise<void> => {
+        // Callback déclenché à chaque détection de trade : découplé du polling pour ne pas figer les autres cibles
+        const onTradeDetected = (trade: DetectedTrade): Promise<void> => {
             const target = this.targetMap.get(trade.targetAddress.toLowerCase());
-            if (!target?.enabled) return;
+            if (!target?.enabled) return Promise.resolve();
 
             console.log(
                 `\n[Signal] Trade détecté pour ${target.alias} sur ${trade.source} : ${trade.side} ${trade.sizeShares} parts @ ${trade.price.toFixed(3)} USDC`
             );
 
-            try {
-                const executed = await replicateUseCase.execute(trade, target);
-                if (executed && !this.config.dryRun) {
-                    await syncLiveHeartbeat();
+            const task = (async () => {
+                try {
+                    const executed = await replicateUseCase.execute(trade, target);
+                    if (executed && !this.config.dryRun) {
+                        void syncLiveHeartbeat(true).catch(() => {});
+                    }
+                } catch (err: unknown) {
+                    console.error("[Signal] Erreur critique lors de la réplication:", err);
+                    void notifier
+                        .sendErrorAlert(
+                            "Erreur d'exécution de trade",
+                            err instanceof Error ? err.stack || err.message : String(err)
+                        )
+                        .catch(() => {});
                 }
-            } catch (err: unknown) {
-                console.error(`[Signal] Erreur critique lors de la réplication:`, err);
-                await notifier.sendErrorAlert(
-                    "Erreur d'exécution de trade",
-                    err instanceof Error ? err.stack || err.message : String(err)
-                );
-            }
+            })();
+
+            this.inFlightTradeTasks.add(task);
+            task.finally(() => {
+                this.inFlightTradeTasks.delete(task);
+            });
+
+            return Promise.resolve();
         };
 
         const initialTargets = this.getUniqueTargets();
@@ -282,9 +340,27 @@ export class BotRunner {
     }
 
     private async syncTargets(apiClient: ApiBackendClientAdapter): Promise<void> {
-        await this.refreshTargets(apiClient);
-        if (this.tracker) {
-            this.tracker.updateTargets(this.getUniqueTargets());
+        if (this.targetSyncPromise) {
+            this.targetSyncDirty = true;
+            await this.targetSyncPromise;
+            return;
+        }
+
+        const run = (async () => {
+            do {
+                this.targetSyncDirty = false;
+                await this.refreshTargets(apiClient);
+                if (this.tracker) {
+                    this.tracker.updateTargets(this.getUniqueTargets());
+                }
+            } while (this.targetSyncDirty && this.isRunning);
+        })();
+
+        this.targetSyncPromise = run;
+        try {
+            await run;
+        } finally {
+            this.targetSyncPromise = null;
         }
     }
 
@@ -297,6 +373,7 @@ export class BotRunner {
                 this.targetMap.set(t.proxyAddress.toLowerCase(), t);
             }
         }
+        this.lastTargetsSyncAt = Date.now();
     }
 
     private setupGracefulShutdown(apiClient: ApiBackendClientAdapter): void {
@@ -304,11 +381,21 @@ export class BotRunner {
             if (!this.isRunning) return;
             console.log("\n[BotRunner] Signal d'arrêt reçu, fermeture propre...");
             this.isRunning = false;
-            if (this.autoRedeemInterval !== null) {
-                clearInterval(this.autoRedeemInterval);
-                this.autoRedeemInterval = null;
+            if (this.autoRedeemTimer !== null) {
+                clearTimeout(this.autoRedeemTimer);
+                this.autoRedeemTimer = null;
+            }
+            if (this.tracker) {
+                await this.tracker.stop();
+            }
+            if (this.inFlightTradeTasks.size > 0) {
+                await Promise.race([
+                    Promise.allSettled(this.inFlightTradeTasks),
+                    new Promise((resolve) => setTimeout(resolve, 2500)),
+                ]);
             }
             if (this.wsClient !== null) {
+                apiClient.setWsConnected(false);
                 this.wsClient.disconnect();
                 this.wsClient = null;
             }
@@ -316,9 +403,6 @@ export class BotRunner {
                 await apiClient.sendShutdown();
             } catch (_err: unknown) {
                 // Ignoré lors de la fermeture
-            }
-            if (this.tracker) {
-                await this.tracker.stop();
             }
             Deno.exit(0);
         };
