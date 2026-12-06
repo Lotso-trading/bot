@@ -76,6 +76,7 @@ Deno.test("formatDiscordChoice - inclut l'option groupée lorsque présente", ()
 
 Deno.test("PolymarketApiTrackerAdapter - extrait groupItemTitle/eventTitle même avec market string", async () => {
     const originalFetch = globalThis.fetch;
+    const nowSec = Math.floor(Date.now() / 1000);
     const detectedTrades: Array<DetectedTrade & Partial<MarketOptionFields>> = [];
 
     globalThis.fetch = (() => {
@@ -101,7 +102,7 @@ Deno.test("PolymarketApiTrackerAdapter - extrait groupItemTitle/eventTitle même
                             group_item_title: "Draw",
                             outcome: "Yes",
                             outcome_index: 0,
-                            timestamp: 1796500000,
+                            timestamp: nowSec,
                         },
                     ],
                 }),
