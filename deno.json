@@ -6,7 +6,7 @@
     "imports": {
         "@lotso-trading/shared": "npm:@lotso-trading/shared@1.0.0-develop.17",
         "@polymarket/client": "npm:@polymarket/client@^0.21.0",
-        "viem": "npm:viem@^2.58.8",
+        "viem": "npm:viem@2.58.10",
         "ws": "npm:ws@^8.23.1",
         "zod": "npm:zod@^4.6.7"
     },

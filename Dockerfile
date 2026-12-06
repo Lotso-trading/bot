@@ -5,11 +5,8 @@ ENV DENO_DIR=/deno-dir
 
 WORKDIR /app
 
-# Copie exclusive des composants requis pour le Bot
-COPY packages/shared/ packages/shared/
-COPY services/bot/ services/bot/
-
-WORKDIR /app/services/bot
+COPY deno.json .npmrc ./
+COPY src/ ./src/
 
 # Pré-cache des dépendances Deno via BuildKit secret (aucun token persisté dans les layers),
 # puis attribution des droits à l'utilisateur non-root `deno` pour l'exécution.
