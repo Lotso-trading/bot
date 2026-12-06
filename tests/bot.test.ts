@@ -1709,8 +1709,8 @@ Deno.test("ReplicateTradeUseCase - persiste tous les trades baleines (pause, rej
 
 Deno.test("BotRunner version helpers - lit les versions bot et shared avec build", async () => {
     const { readBotVersion, readSharedVersion } = await import("../src/interfaces/bot-runner.ts");
-    assertMatch(readBotVersion(), /^\d+\.\d+\.\d+ \(build #\d+\)$/);
-    assertMatch(readSharedVersion(), /^\d+\.\d+\.\d+ \(build #\d+\)$/);
+    assertMatch(readBotVersion(), /^\d+\.\d+\.\d+(?: \(build #[1-9]\d*\))?$/);
+    assertMatch(readSharedVersion(), /^\d+\.\d+\.\d+(?: \(build #[1-9]\d*\))?$/);
 });
 
 Deno.test("PolymarketClobAdapter - lit solde pUSD, exécute BUY/SELL en FAK avec bornes et rejette 0-fill", async () => {

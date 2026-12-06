@@ -47,7 +47,7 @@
         [
             "@semantic-release/exec",
             {
-                "prepareCmd": "node -e 'const fs=require(\"fs\"),v=process.argv[1],r=fs.readFileSync(\"deno.json\",\"utf8\"),n=r.replace(/^([ \\t]*\"version\"\\s*:\\s*)\"[^\"]*\"/m,(m,p)=>p+JSON.stringify(v));if(n===r)throw new Error(\"version not found\");fs.writeFileSync(\"deno.json\",n)' \"${nextRelease.version}\""
+                "prepareCmd": "node -e 'const fs=require(\"fs\"),v=process.argv[1],r=fs.readFileSync(\"deno.json\",\"utf8\");let n=r.replace(/^([ \\t]*\"version\"\\s*:\\s*)\"[^\"]*\"/m,(m,p)=>p+JSON.stringify(v));if(n===r)throw new Error(\"version not found\");n=/^[ \\t]*\"build\"\\s*:/m.test(n)?n.replace(/^([ \\t]*\"build\"\\s*:\\s*)(?:\"[^\"]*\"|\\d+)/m,(m,p)=>p+\"\\\"0\\\"\"):n.replace(/^([ \\t]*)(\"version\"\\s*:\\s*\"[^\"]*\")(\\s*,?)/m,(m,i,ve,c)=>i+ve+\",\\n\"+i+\"\\\"build\\\": \\\"0\\\"\"+c);fs.writeFileSync(\"deno.json\",n)' \"${nextRelease.version}\""
             }
         ],
         [
