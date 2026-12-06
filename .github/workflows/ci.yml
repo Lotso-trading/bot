@@ -179,8 +179,17 @@ jobs:
       deploy_path: "/opt/copy-trading"
       commands: |
         IMAGE_TAG="ghcr.io/lotso-trading/bot:${{ needs.release.outputs.new_release_version }}"
-        echo '${{ github.token }}' | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-        docker pull "$IMAGE_TAG"
+        if ! docker pull "$IMAGE_TAG"; then
+          if [ -n "${GHCR_TOKEN:-}" ]; then
+            TMP_DOCKER_CFG=$(mktemp -d)
+            trap 'rm -rf "$TMP_DOCKER_CFG"' EXIT
+            export DOCKER_CONFIG="$TMP_DOCKER_CFG"
+            printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "${GHCR_ACTOR:-github-actions}" --password-stdin
+            docker pull "$IMAGE_TAG"
+          else
+            exit 1
+          fi
+        fi
         if [ ! -f docker-compose.swarm.yml ]; then
           curl -fsSL "https://raw.githubusercontent.com/Lotso-trading/lotso-core/main/docker-compose.swarm.yml" -o docker-compose.swarm.yml
         fi
