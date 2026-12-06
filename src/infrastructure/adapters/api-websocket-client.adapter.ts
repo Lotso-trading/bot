@@ -1,10 +1,12 @@
 import type { RiskConfig } from "@lotso-trading/shared";
+import { WebSocket as WsClient } from "ws";
 
 interface WsEventMessage {
     event?: string;
     data?: unknown;
 }
 
+export type ConnectCallback = () => void | Promise<void>;
 export type TargetChangeCallback = () => void | Promise<void>;
 export type ConfigChangeCallback = (config: RiskConfig) => void | Promise<void>;
 export type PositionClosedCallback = (data: {
@@ -12,16 +14,26 @@ export type PositionClosedCallback = (data: {
     closeReason?: string;
     settledPayoutUsdc?: number;
 }) => void | Promise<void>;
+export type CheckResolutionsCallback = () => void | Promise<void>;
 
 export class ApiWebSocketClientAdapter {
-    private socket: WebSocket | null = null;
+    private socket: WsClient | null = null;
     private isRunning = false;
     private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    private reconnectAttempts = 0;
+    private connectCallbacks: Set<ConnectCallback> = new Set();
+    private disconnectCallbacks: Set<ConnectCallback> = new Set();
     private targetChangeCallbacks: Set<TargetChangeCallback> = new Set();
     private configChangeCallbacks: Set<ConfigChangeCallback> = new Set();
     private positionClosedCallbacks: Set<PositionClosedCallback> = new Set();
+    private checkResolutionsCallbacks: Set<CheckResolutionsCallback> = new Set();
 
-    constructor(private readonly wsUrl: string) {}
+    constructor(
+        private readonly wsUrl: string,
+        private readonly botVersion?: string,
+        private readonly dryRun?: boolean,
+        private readonly botApiKey?: string
+    ) {}
 
     connect(): void {
         this.isRunning = true;
@@ -32,26 +44,47 @@ export class ApiWebSocketClientAdapter {
         if (!this.isRunning) return;
 
         try {
-            // Connexion avec identification role=bot
+            // Connexion avec identification role=bot, version & mode dryRun effectif
+            const versionParam = this.botVersion
+                ? `&version=${encodeURIComponent(this.botVersion)}`
+                : "";
+            const dryRunParam =
+                typeof this.dryRun === "boolean" ? `&dryRun=${String(this.dryRun)}` : "";
             const url = this.wsUrl.includes("?")
-                ? `${this.wsUrl}&role=bot`
-                : `${this.wsUrl}?role=bot`;
+                ? `${this.wsUrl}&role=bot${versionParam}${dryRunParam}`
+                : `${this.wsUrl}?role=bot${versionParam}${dryRunParam}`;
 
-            this.socket = new WebSocket(url);
+            const wsOptions = this.botApiKey
+                ? { headers: { "x-bot-api-key": this.botApiKey } }
+                : undefined;
 
-            this.socket.onopen = () => {
+            this.socket = new WsClient(url, wsOptions);
+
+            this.socket.on("open", () => {
+                this.reconnectAttempts = 0;
                 console.log(`[BotWsClient] Connecté au flux temps réel de l'API (${url})`);
-                // Identification explicite par message
                 try {
-                    this.socket?.send(JSON.stringify({ event: "bot:identify", role: "bot" }));
+                    this.socket?.send(
+                        JSON.stringify({
+                            event: "bot:identify",
+                            role: "bot",
+                            version: this.botVersion,
+                            ...(typeof this.dryRun === "boolean" ? { dryRun: this.dryRun } : {}),
+                        })
+                    );
                 } catch (_err: unknown) {
                     // Ignoré
                 }
-            };
+                for (const cb of this.connectCallbacks) {
+                    Promise.resolve(cb()).catch((err: unknown) => {
+                        console.warn("[BotWsClient] Erreur callback onConnect:", err);
+                    });
+                }
+            });
 
-            this.socket.onmessage = async (event: MessageEvent) => {
+            this.socket.on("message", async (rawData: unknown) => {
                 try {
-                    const payload = JSON.parse(String(event.data)) as WsEventMessage;
+                    const payload = JSON.parse(String(rawData)) as WsEventMessage;
                     if (!payload?.event) return;
 
                     if (
@@ -76,28 +109,57 @@ export class ApiWebSocketClientAdapter {
                         for (const cb of this.positionClosedCallbacks) {
                             await cb(data);
                         }
+                    } else if (payload.event === "bot:check-resolutions") {
+                        console.log(
+                            "[BotWsClient] Demande manuelle de vérification des résolutions reçue"
+                        );
+                        for (const cb of this.checkResolutionsCallbacks) {
+                            await cb();
+                        }
                     }
                 } catch (err: unknown) {
                     console.warn("[BotWsClient] Erreur parsing message WebSocket:", err);
                 }
-            };
+            });
 
-            this.socket.onclose = () => {
+            this.socket.on("close", () => {
                 this.socket = null;
-                if (this.isRunning) {
-                    console.log(
-                        "[BotWsClient] Connexion perdue, tentative de reconnexion dans 3s..."
-                    );
-                    this.scheduleReconnect();
+                for (const cb of this.disconnectCallbacks) {
+                    Promise.resolve(cb()).catch(() => {});
                 }
-            };
+                if (this.isRunning) {
+                    const delayMs = this.computeReconnectDelayMs();
+                    console.log(
+                        `[BotWsClient] Connexion perdue, tentative de reconnexion dans ${(delayMs / 1000).toFixed(1)}s...`
+                    );
+                    this.scheduleReconnect(delayMs);
+                }
+            });
 
-            this.socket.onerror = () => {
-                this.socket?.close();
-            };
+            this.socket.on("error", () => {
+                try {
+                    this.socket?.close();
+                } catch (_err: unknown) {
+                    // Ignoré
+                }
+            });
         } catch (_err: unknown) {
             this.scheduleReconnect();
         }
+    }
+
+    onConnect(callback: ConnectCallback): () => void {
+        this.connectCallbacks.add(callback);
+        return () => {
+            this.connectCallbacks.delete(callback);
+        };
+    }
+
+    onDisconnect(callback: ConnectCallback): () => void {
+        this.disconnectCallbacks.add(callback);
+        return () => {
+            this.disconnectCallbacks.delete(callback);
+        };
     }
 
     onTargetChange(callback: TargetChangeCallback): () => void {
@@ -121,6 +183,13 @@ export class ApiWebSocketClientAdapter {
         };
     }
 
+    onCheckResolutionsRequested(callback: CheckResolutionsCallback): () => void {
+        this.checkResolutionsCallbacks.add(callback);
+        return () => {
+            this.checkResolutionsCallbacks.delete(callback);
+        };
+    }
+
     disconnect(): void {
         this.isRunning = false;
         if (this.reconnectTimer !== null) {
@@ -138,11 +207,17 @@ export class ApiWebSocketClientAdapter {
         console.log("[BotWsClient] Déconnexion du client WebSocket");
     }
 
-    private scheduleReconnect(): void {
+    private computeReconnectDelayMs(): number {
+        const delay = Math.min(30_000, 3_000 * 2 ** this.reconnectAttempts);
+        this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 10);
+        return delay;
+    }
+
+    private scheduleReconnect(delayMs = this.computeReconnectDelayMs()): void {
         if (this.reconnectTimer !== null || !this.isRunning) return;
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = null;
             this.initSocket();
-        }, 3000);
+        }, delayMs);
     }
 }

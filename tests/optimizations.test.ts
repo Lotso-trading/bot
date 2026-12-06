@@ -1,0 +1,513 @@
+import { assertEquals, assertRejects } from "jsr:@std/assert";
+import {
+    DEFAULT_RISK_CONFIG,
+    type DetectedTrade,
+    type ExecutedTrade,
+    type OpenPosition,
+    type TargetTrader,
+} from "@lotso-trading/shared";
+import { OrderPostStatus } from "@polymarket/client";
+import { ReplicateTradeUseCase } from "../src/application/use-cases/replicate-trade.use-case.ts";
+import { SettlePositionsUseCase } from "../src/application/use-cases/settle-positions.use-case.ts";
+import { mapWithConcurrency } from "../src/common/async-pool.ts";
+import { fetchJson } from "../src/common/http-client.ts";
+import { polygonChain } from "../src/common/polygon-chain.ts";
+import type { IApiClientPort } from "../src/domain/ports/api-client.port.ts";
+import type { ExecutionOptions, IExecutorPort } from "../src/domain/ports/executor.port.ts";
+import type { INotifierPort } from "../src/domain/ports/notifier.port.ts";
+import { ApiBackendClientAdapter } from "../src/infrastructure/adapters/api-backend-client.adapter.ts";
+import { DryRunExecutorAdapter } from "../src/infrastructure/adapters/dry-run-executor.adapter.ts";
+import { HybridTrackerAdapter } from "../src/infrastructure/adapters/hybrid-tracker.adapter.ts";
+import { PolymarketApiTrackerAdapter } from "../src/infrastructure/adapters/polymarket-api-tracker.adapter.ts";
+import { PolymarketClobAdapter } from "../src/infrastructure/adapters/polymarket-clob.adapter.ts";
+
+function makeTarget(address = "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e"): TargetTrader {
+    return {
+        id: "t-opt",
+        address,
+        alias: "WhaleOpt",
+        enabled: true,
+        weightMultiplier: 1,
+        stats: {
+            totalCopiedTrades: 0,
+            totalCopiedVolumeUsdc: 0,
+            realizedPnlUsdc: 0,
+            winRatePercent: 0,
+        },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+    };
+}
+
+function makeTrade(overrides: Partial<DetectedTrade> = {}): DetectedTrade {
+    return {
+        id: "dt-opt-1",
+        targetAddress: "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e",
+        marketSlug: "opt-market",
+        marketQuestion: "Optimization test?",
+        conditionId: "0xef4a879c31da19e9ec9959c0de93e5bb65c679d6c55e6e958121af0710125739",
+        assetAddress: "123456789012345678901234567890",
+        outcomeIndex: 0,
+        outcomeLabel: "Yes",
+        side: "BUY",
+        price: 0.5,
+        sizeShares: 100,
+        sizeUsdc: 50,
+        detectedAt: Date.now(),
+        source: "POLYMARKET_API",
+        ...overrides,
+    };
+}
+
+Deno.test("mapWithConcurrency - préserve l'ordre et respecte le plafond de concurrence", async () => {
+    let active = 0;
+    let maxActive = 0;
+    const inputs = [10, 20, 30, 40, 50, 60];
+
+    const outputs = await mapWithConcurrency(inputs, 2, async (val, idx) => {
+        active++;
+        if (active > maxActive) maxActive = active;
+        await new Promise((r) => setTimeout(r, (inputs.length - idx) * 3));
+        active--;
+        return val * 2;
+    });
+
+    assertEquals(maxActive <= 2, true);
+    assertEquals(outputs, [20, 40, 60, 80, 100, 120]);
+});
+
+Deno.test("ApiBackendClientAdapter - cache RiskConfig via WS et coalescing single-flight getMetrics", async () => {
+    const origFetch = globalThis.fetch;
+    let configCalls = 0;
+    let metricsCalls = 0;
+
+    try {
+        globalThis.fetch = (async (input: string | URL | Request) => {
+            const url =
+                typeof input === "string"
+                    ? input
+                    : input instanceof URL
+                      ? input.toString()
+                      : input.url;
+            if (url.endsWith("/api/config")) {
+                configCalls++;
+                await new Promise((r) => setTimeout(r, 10));
+                return new Response(
+                    JSON.stringify({
+                        success: true,
+                        data: { ...DEFAULT_RISK_CONFIG, maxSlippagePercent: 3 },
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } }
+                );
+            }
+            if (url.endsWith("/api/metrics")) {
+                metricsCalls++;
+                await new Promise((r) => setTimeout(r, 15));
+                return new Response(
+                    JSON.stringify({
+                        success: true,
+                        data: { realizedPnlUsdc: 10, availableCashUsdc: 500 },
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } }
+                );
+            }
+            return new Response(JSON.stringify({ success: true, data: [] }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            });
+        }) as typeof globalThis.fetch;
+
+        const client = new ApiBackendClientAdapter("http://api:3000", "secret", 5_000, 60_000);
+
+        const [cfg1, cfg2] = await Promise.all([client.getBotConfig(), client.getBotConfig()]);
+        assertEquals(configCalls, 1);
+        assertEquals(cfg1.maxSlippagePercent, 3);
+        assertEquals(cfg2.maxSlippagePercent, 3);
+
+        client.setCachedBotConfig({ ...DEFAULT_RISK_CONFIG, maxSlippagePercent: 7 }, true);
+        const cfgWs = await client.getBotConfig();
+        assertEquals(cfgWs.maxSlippagePercent, 7);
+        assertEquals(configCalls, 1);
+
+        client.setWsConnected(false);
+        await client.getBotConfig();
+        assertEquals(configCalls, 2);
+
+        const [m1, m2] = await Promise.all([client.getMetrics(), client.getMetrics()]);
+        assertEquals(metricsCalls, 1);
+        assertEquals(m1?.availableCashUsdc, 500);
+        assertEquals(m2?.availableCashUsdc, 500);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+Deno.test("ReplicateTradeUseCase - court-circuite les I/O sur rejet local et n'attend pas Discord", async () => {
+    let positionsCalls = 0;
+    let priceCalls = 0;
+    let buyOptionsPrice: number | undefined;
+    let slowWebhookFinished = false;
+
+    const apiClient: IApiClientPort = {
+        getActiveTargets: () => Promise.resolve([]),
+        getBotConfig: () =>
+            Promise.resolve({
+                ...DEFAULT_RISK_CONFIG,
+                isBotRunning: true,
+                dryRun: true,
+                minPrice: 0.1,
+                maxPrice: 0.9,
+            }),
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: () => {
+            positionsCalls++;
+            return Promise.resolve([]);
+        },
+        getMetrics: () =>
+            Promise.resolve({
+                realizedPnlUsdc: 0,
+                availableCashUsdc: 500,
+                initialCapitalUsdc: 500,
+            }),
+        recordTrade: (t) => Promise.resolve(t),
+        recordWhaleTrade: (wt) => Promise.resolve(wt),
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+
+    const executor: IExecutorPort = {
+        getAvailableBalanceUsdc: () => Promise.resolve(500),
+        getCurrentBestPrice: () => {
+            priceCalls++;
+            return Promise.resolve(0.5);
+        },
+        executeBuy: (trade, sizeUsdc, options?: ExecutionOptions) => {
+            buyOptionsPrice = options?.currentMarketPrice;
+            return Promise.resolve({
+                id: `buy_${trade.id}`,
+                detectedTradeId: trade.id,
+                targetAddress: trade.targetAddress,
+                conditionId: trade.conditionId,
+                assetAddress: trade.assetAddress,
+                side: "BUY",
+                targetPrice: trade.price,
+                executedPrice: 0.5,
+                slippagePercent: 0,
+                shares: sizeUsdc / 0.5,
+                costUsdc: sizeUsdc,
+                status: "FILLED",
+                isDryRun: true,
+                executedAt: Date.now(),
+            });
+        },
+        executeSell: () => Promise.reject(new Error("non attendu")),
+    };
+
+    let releaseDiscord!: () => void;
+    const discordGate = new Promise<void>((resolve) => {
+        releaseDiscord = () => {
+            slowWebhookFinished = true;
+            resolve();
+        };
+    });
+
+    const notifier: INotifierPort = {
+        sendBuyAlert: () => discordGate,
+        sendSellAlert: () => Promise.resolve(),
+        sendRejectionAlert: () => Promise.resolve(),
+        sendErrorAlert: () => Promise.resolve(),
+    };
+
+    const useCase = new ReplicateTradeUseCase(apiClient, executor, notifier);
+    const target = makeTarget();
+
+    // 1. Cote hors bornes (0.97 > 0.90) -> rejet immédiat avant getAllOpenPositions et getCurrentBestPrice
+    const outOfBounds = await useCase.execute(makeTrade({ id: "dt-oob", price: 0.97 }), target);
+    assertEquals(outOfBounds, null);
+    assertEquals(positionsCalls, 0);
+    assertEquals(priceCalls, 0);
+
+    // 2. Trade valide -> résout avant que Discord lent termine et transmet currentMarketPrice à executeBuy
+    const filled = await useCase.execute(makeTrade({ id: "dt-fast" }), target);
+    assertEquals(filled?.status, "FILLED");
+    assertEquals(buyOptionsPrice, 0.5);
+    assertEquals(slowWebhookFinished, false);
+
+    releaseDiscord();
+    await Promise.resolve();
+});
+
+Deno.test("DryRunExecutorAdapter - réutilise currentMarketPrice sans double appel CLOB /price", async () => {
+    const origFetch = globalThis.fetch;
+    let clobPriceCalls = 0;
+
+    try {
+        globalThis.fetch = (async () => {
+            clobPriceCalls++;
+            return new Response(JSON.stringify({ price: "0.52" }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            });
+        }) as typeof globalThis.fetch;
+
+        const dryExecutor = new DryRunExecutorAdapter("https://clob.polymarket.com", 1000);
+        const executed = await dryExecutor.executeBuy(makeTrade(), 25, {
+            currentMarketPrice: 0.51,
+        });
+
+        assertEquals(clobPriceCalls, 0);
+        assertEquals(executed.executedPrice > 0.51, true);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+Deno.test("PolymarketClobAdapter - met en cache le solde collatéral 5s et l'invalide après BUY", async () => {
+    let balanceFetchCount = 0;
+    const mockClient = {
+        account: {
+            signer: "0x0553E3e4cc3a66077F251A23A8742aE9231ae12B",
+            wallet: "0x389baa41824c3d49e9dc9318c16461169a1f9cb9",
+            walletType: 3,
+        },
+        fetchPrice: () => Promise.resolve("0.5"),
+        placeMarketOrder: () =>
+            Promise.resolve({
+                ok: true as const,
+                orderId: "ord_cache_1" as never,
+                status: OrderPostStatus.MATCHED,
+                makingAmount: "10.00" as never,
+                takingAmount: "20.0" as never,
+                transactionsHashes: [`0x${"c".repeat(64)}` as never],
+                tradeIds: [],
+            }),
+    };
+
+    const adapter = new PolymarketClobAdapter(
+        "https://clob.polymarket.com",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        1,
+        undefined,
+        undefined,
+        undefined,
+        {
+            clientFactory: () => Promise.resolve(mockClient),
+            balanceFetcher: () => {
+                balanceFetchCount++;
+                return Promise.resolve({
+                    balance: "100000000",
+                    allowances: { "0xspender": 1000000000n },
+                });
+            },
+        }
+    );
+
+    const b1 = await adapter.getAvailableBalanceUsdc();
+    const b2 = await adapter.getAvailableBalanceUsdc();
+    assertEquals(b1, 100);
+    assertEquals(b2, 100);
+    assertEquals(balanceFetchCount, 1);
+
+    await adapter.executeBuy(makeTrade(), 10, { maxSlippagePercent: 2, orderType: "FAK" });
+    await adapter.getAvailableBalanceUsdc();
+    assertEquals(balanceFetchCount, 2);
+});
+
+Deno.test("HybridTrackerAdapter - déduplique les doublons exacts mais conserve plusieurs legs dans une même tx", async () => {
+    const apiTracker = new PolymarketApiTrackerAdapter("https://data-api.polymarket.com", 60_000);
+    const received: DetectedTrade[] = [];
+    const origFetch = globalThis.fetch;
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    try {
+        globalThis.fetch = (async () =>
+            new Response(
+                JSON.stringify([
+                    {
+                        id: "leg-1",
+                        timestamp: nowSec + 10,
+                        side: "BUY",
+                        price: 0.4,
+                        size: 10,
+                        condition_id: "0xcond_multi",
+                        token_id: "111111111111111111111111",
+                        transaction_hash: "0xsametx",
+                        outcome: "Yes",
+                    },
+                    {
+                        id: "leg-2",
+                        timestamp: nowSec + 10,
+                        side: "BUY",
+                        price: 0.6,
+                        size: 15,
+                        condition_id: "0xcond_multi",
+                        token_id: "222222222222222222222222",
+                        transaction_hash: "0xsametx",
+                        outcome: "No",
+                    },
+                    {
+                        id: "leg-2-dup",
+                        timestamp: nowSec + 10,
+                        side: "BUY",
+                        price: 0.6,
+                        size: 15,
+                        condition_id: "0xcond_multi",
+                        token_id: "222222222222222222222222",
+                        transaction_hash: "0xsametx",
+                        outcome: "No",
+                    },
+                ]),
+                { status: 200, headers: { "content-type": "application/json" } }
+            )) as typeof globalThis.fetch;
+
+        const hybrid = new HybridTrackerAdapter(apiTracker, null);
+        await hybrid.start([makeTarget()], (t) => {
+            received.push(t);
+            return Promise.resolve();
+        });
+        await hybrid.stop();
+
+        assertEquals(received.length, 2);
+        assertEquals(received[0]?.outcomeLabel, "Yes");
+        assertEquals(received[1]?.outcomeLabel, "No");
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+Deno.test("SettlePositionsUseCase - évite Gamma quand CLOB indique closed:false et mutualise le conditionId entre Yes/No", async () => {
+    const origFetch = globalThis.fetch;
+    let clobCalls = 0;
+    let gammaCalls = 0;
+
+    const sharedCondition = "0xshared0000000000000000000000000000000000000000000000000000000001";
+    const posYes: OpenPosition = {
+        id: "p-yes",
+        conditionId: sharedCondition,
+        assetAddress: "10001",
+        marketSlug: "shared-market",
+        marketQuestion: "Shared?",
+        outcomeLabel: "Yes",
+        status: "OPEN",
+        totalShares: 10,
+        avgEntryPrice: 0.5,
+        totalInvestedUsdc: 5,
+        currentMarketPrice: 0.5,
+        currentMarketValueUsdc: 5,
+        unrealizedPnlUsdc: 0,
+        unrealizedPnlPercent: 0,
+        targetAddress: "0x1111111111111111111111111111111111111111",
+        openedAt: Date.now(),
+        updatedAt: Date.now(),
+    };
+    const posNo: OpenPosition = {
+        ...posYes,
+        id: "p-no",
+        assetAddress: "10002",
+        outcomeLabel: "No",
+    };
+
+    const apiClient: IApiClientPort = {
+        getActiveTargets: () => Promise.resolve([]),
+        getBotConfig: () => Promise.resolve(DEFAULT_RISK_CONFIG),
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: () => Promise.resolve([posYes, posNo]),
+        recordTrade: (t: ExecutedTrade) => Promise.resolve(t),
+        closePosition: () => Promise.resolve(null),
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+
+    globalThis.fetch = ((url: string | URL | Request) => {
+        const u = String(url);
+        if (u.includes("clob.polymarket.com")) {
+            clobCalls++;
+            return Promise.resolve(
+                new Response(
+                    JSON.stringify({
+                        closed: false,
+                        tokens: [
+                            { outcome: "Yes", winner: false, price: 0.55 },
+                            { outcome: "No", winner: false, price: 0.45 },
+                        ],
+                    }),
+                    { status: 200 }
+                )
+            );
+        }
+        gammaCalls++;
+        return Promise.resolve(new Response("[]", { status: 200 }));
+    }) as typeof fetch;
+
+    try {
+        const useCase = new SettlePositionsUseCase(apiClient);
+        const res = await useCase.execute();
+        assertEquals(res.settledCount, 0);
+        assertEquals(clobCalls, 1);
+        assertEquals(gammaCalls, 0);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+Deno.test("fetchJson - sérialise params GET, corps JSON POST, réponses vides et erreurs HTTP", async () => {
+    const origFetch = globalThis.fetch;
+    let capturedUrl = "";
+    let capturedMethod = "";
+    let capturedContentType = "";
+    let capturedBody = "";
+
+    try {
+        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+            capturedUrl = String(input);
+            capturedMethod = init?.method ?? "GET";
+            const headers = (init?.headers ?? {}) as Record<string, string>;
+            capturedContentType = headers["content-type"] ?? "";
+            capturedBody = typeof init?.body === "string" ? init.body : "";
+
+            if (capturedUrl.includes("/fail")) {
+                return new Response("down", { status: 503, statusText: "Service Unavailable" });
+            }
+            if (capturedUrl.includes("/empty")) {
+                return new Response(null, { status: 204 });
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }) as typeof globalThis.fetch;
+
+        const getRes = await fetchJson<{ ok: boolean }>("http://api:3000/items", {
+            params: { limit: 10, filter: "yes", ignored: undefined },
+        });
+        assertEquals(getRes.ok, true);
+        assertEquals(capturedMethod, "GET");
+        assertEquals(capturedUrl, "http://api:3000/items?limit=10&filter=yes");
+
+        await fetchJson("http://api:3000/items", {
+            method: "POST",
+            headers: { "x-bot-api-key": "k" },
+            body: { amount: 42 },
+        });
+        assertEquals(capturedMethod, "POST");
+        assertEquals(capturedContentType, "application/json");
+        assertEquals(capturedBody, JSON.stringify({ amount: 42 }));
+
+        const emptyRes = await fetchJson("http://api:3000/empty");
+        assertEquals(emptyRes, undefined);
+
+        await assertRejects(
+            () => fetchJson("http://api:3000/fail"),
+            Error,
+            "HTTP 503 Service Unavailable"
+        );
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+Deno.test("polygonChain - expose l'ID Polygon PoS (137) et multicall3 sans importer viem/chains", () => {
+    assertEquals(polygonChain.id, 137);
+    assertEquals(polygonChain.name, "Polygon");
+    assertEquals(
+        polygonChain.contracts.multicall3.address,
+        "0xca11bde05977b3631167028862be2a173976ca11"
+    );
+});

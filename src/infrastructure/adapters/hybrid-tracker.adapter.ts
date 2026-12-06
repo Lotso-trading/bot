@@ -9,13 +9,15 @@ export class HybridTrackerAdapter implements ITrackerPort {
 
     constructor(
         private readonly apiTracker: PolymarketApiTrackerAdapter,
-        private readonly polygonTracker: PolygonRpcTrackerAdapter
+        private readonly polygonTracker?: PolygonRpcTrackerAdapter | null
     ) {}
 
     async start(targets: TargetTrader[], onTrade: OnTradeCallback): Promise<void> {
         const safeCallback: OnTradeCallback = async (trade: DetectedTrade) => {
-            // Clé unique de déduplication : hash de transaction ou ID
-            const dedupKey = trade.transactionHash || trade.id;
+            // Clé unique par fill (préserve plusieurs legs/outcomes distincts dans une même tx)
+            const dedupKey = trade.transactionHash
+                ? `${trade.transactionHash.toLowerCase()}:${(trade.assetAddress || trade.conditionId).toLowerCase()}:${trade.side}:${trade.sizeShares}:${trade.price}`
+                : trade.id;
             if (this.deduplicator.isDuplicate(dedupKey)) {
                 return;
             }
@@ -24,18 +26,23 @@ export class HybridTrackerAdapter implements ITrackerPort {
             await onTrade(trade);
         };
 
-        await Promise.all([
-            this.apiTracker.start(targets, safeCallback),
-            this.polygonTracker.start(targets, safeCallback),
-        ]);
+        const starters: Promise<void>[] = [this.apiTracker.start(targets, safeCallback)];
+        if (this.polygonTracker) {
+            starters.push(this.polygonTracker.start(targets, safeCallback));
+        }
+        await Promise.all(starters);
     }
 
     updateTargets(targets: TargetTrader[]): void {
         this.apiTracker.updateTargets(targets);
-        this.polygonTracker.updateTargets(targets);
+        this.polygonTracker?.updateTargets(targets);
     }
 
     async stop(): Promise<void> {
-        await Promise.all([this.apiTracker.stop(), this.polygonTracker.stop()]);
+        const stoppers: Promise<void>[] = [this.apiTracker.stop()];
+        if (this.polygonTracker) {
+            stoppers.push(this.polygonTracker.stop());
+        }
+        await Promise.all(stoppers);
     }
 }

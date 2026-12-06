@@ -6,18 +6,21 @@ import {
     type OpenPosition,
     type TargetTrader,
 } from "@lotso-trading/shared";
+import { formatDiscordChoice, type MarketOptionFields } from "../../common/market-options.ts";
 import type { INotifierPort } from "../../domain/ports/notifier.port.ts";
 
 export interface DiscordWebhookConfig {
     buyWebhookUrl?: string;
     sellWebhookUrl?: string;
     closedPositionsWebhookUrl?: string;
+    autoRedeemWebhookUrl?: string;
     webhookUrl?: string;
 }
 
 export class DiscordWebhookAdapter implements INotifierPort {
     private readonly buyWebhookUrl?: string;
     private readonly sellWebhookUrl?: string;
+    private readonly autoRedeemWebhookUrl?: string;
     private readonly fetcher: typeof fetch;
 
     constructor(options?: DiscordWebhookConfig | string, fetcher: typeof fetch = fetch) {
@@ -25,10 +28,16 @@ export class DiscordWebhookAdapter implements INotifierPort {
         if (typeof options === "string") {
             this.buyWebhookUrl = options;
             this.sellWebhookUrl = options;
+            this.autoRedeemWebhookUrl = options;
         } else if (options) {
             this.buyWebhookUrl = options.buyWebhookUrl || options.webhookUrl;
             this.sellWebhookUrl =
                 options.closedPositionsWebhookUrl || options.sellWebhookUrl || options.webhookUrl;
+            this.autoRedeemWebhookUrl =
+                options.autoRedeemWebhookUrl ||
+                options.closedPositionsWebhookUrl ||
+                options.sellWebhookUrl ||
+                options.webhookUrl;
         }
     }
 
@@ -43,7 +52,9 @@ export class DiscordWebhookAdapter implements INotifierPort {
         const dryRunBadge = trade.isDryRun ? " [SIMULATION]" : " [RÉEL]";
         const marketUrl = this.getMarketUrl(trade.marketSlug);
         const question = trade.marketQuestion || "Marché Polymarket";
-        const outcome = trade.outcomeLabel || "YES";
+        const outcome = formatDiscordChoice(
+            trade as { outcomeLabel?: string } & Partial<MarketOptionFields>
+        );
 
         const payload: DiscordWebhookPayload = {
             username: "Lotso",
@@ -114,7 +125,14 @@ export class DiscordWebhookAdapter implements INotifierPort {
         const marketSlug = trade.marketSlug || position?.marketSlug;
         const marketUrl = this.getMarketUrl(marketSlug);
         const question = trade.marketQuestion || position?.marketQuestion || "Marché Polymarket";
-        const outcome = trade.outcomeLabel || position?.outcomeLabel || "YES";
+        const tradeOpts = trade as { outcomeLabel?: string } & Partial<MarketOptionFields>;
+        const posOpts = position as
+            | ({ outcomeLabel?: string } & Partial<MarketOptionFields>)
+            | undefined;
+        const outcome = formatDiscordChoice({
+            outcomeLabel: tradeOpts.outcomeLabel || posOpts?.outcomeLabel,
+            groupItemTitle: tradeOpts.groupItemTitle || posOpts?.groupItemTitle,
+        });
         const investedUsdc = position ? trade.shares * position.avgEntryPrice : 0;
         const pnlUsdc = position ? trade.costUsdc - investedUsdc : 0;
         const pnlSign = pnlUsdc >= 0 ? "+" : "";
@@ -185,7 +203,7 @@ export class DiscordWebhookAdapter implements INotifierPort {
     }
 
     async sendRedeemAlert(position: OpenPosition, txHash: string, isDryRun = false): Promise<void> {
-        const targetUrl = this.sellWebhookUrl || this.buyWebhookUrl;
+        const targetUrl = this.autoRedeemWebhookUrl || this.sellWebhookUrl || this.buyWebhookUrl;
         if (!targetUrl) return;
 
         const payload = buildAutoRedeemEmbed(position, txHash, isDryRun);

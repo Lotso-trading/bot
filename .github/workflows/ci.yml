@@ -9,12 +9,17 @@ on:
     branches:
       - develop
       - main
+  workflow_dispatch:
 
 permissions:
   contents: write
-  packages: read
+  packages: write
   issues: write
   pull-requests: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/bot
 
 jobs:
   validate-and-test:
@@ -74,13 +79,17 @@ jobs:
   release:
     name: Release & Changelog
     needs: validate-and-test
-    if: github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'develop')
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref_name == 'main' || github.ref_name == 'develop')
     runs-on: ubuntu-latest
+    outputs:
+      new_release_published: ${{ steps.semantic.outputs.new_release_published }}
+      new_release_version: ${{ steps.semantic.outputs.new_release_version }}
     steps:
       - name: Checkout Bot Service
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -102,14 +111,107 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # 2. Branche main : Semantic-Release officiel
+      # 2. Branche main : Semantic-Release officiel (deno.json + CHANGELOG.md + Tag + GitHub Release)
       - name: Semantic Release on Main
+        id: semantic
         if: github.ref_name == 'main'
-        run: |
-          npx --yes \
-            -p semantic-release@^24.2.0 \
-            -p @semantic-release/github@^11.0.0 \
-            -p conventional-changelog-conventionalcommits@^8.0.0 \
-            semantic-release
+        uses: cycjimmy/semantic-release-action@v4
+        with:
+          extra_plugins: |
+            @semantic-release/changelog
+            @semantic-release/git
+            @semantic-release/exec
+            conventional-changelog-conventionalcommits@^9.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-and-push:
+    name: Build & Push Docker Image
+    needs: release
+    if: github.ref_name == 'main' && needs.release.outputs.new_release_published == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.release.outputs.new_release_version }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker Metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.release.outputs.new_release_version }}
+            type=raw,value=latest
+
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          platforms: linux/amd64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          secrets: |
+            github_token=${{ secrets.GH_TOKEN || secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
+
+  deploy:
+    name: Deploy to Production
+    needs: [release, build-and-push]
+    if: github.ref_name == 'main' && needs.release.outputs.new_release_published == 'true'
+    uses: Lotso-trading/lotso-core/.github/workflows/ssh-deploy-template.yml@main
+    with:
+      app_name: "bot"
+      deploy_path: "/opt/copy-trading"
+      commands: |
+        IMAGE_TAG="ghcr.io/lotso-trading/bot:${{ needs.release.outputs.new_release_version }}"
+        if ! docker pull "$IMAGE_TAG"; then
+          if [ -n "${GHCR_TOKEN:-}" ]; then
+            TMP_DOCKER_CFG=$(mktemp -d)
+            trap 'rm -rf "$TMP_DOCKER_CFG"' EXIT
+            export DOCKER_CONFIG="$TMP_DOCKER_CFG"
+            printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "${GHCR_ACTOR:-github-actions}" --password-stdin
+            docker pull "$IMAGE_TAG"
+          else
+            exit 1
+          fi
+        fi
+        if [ ! -f docker-compose.swarm.yml ]; then
+          curl -fsSL "https://raw.githubusercontent.com/Lotso-trading/lotso-core/main/docker-compose.swarm.yml" -o docker-compose.swarm.yml
+        fi
+        sed -i "s|image:.*lotso-trading/bot.*|image: $IMAGE_TAG|g" docker-compose.swarm.yml
+        set -a
+        [ -f .env ] && . ./.env
+        set +a
+        docker stack deploy -c docker-compose.swarm.yml lotso --with-registry-auth
+        echo "=== État des services Docker Swarm ==="
+        docker service ls
+        docker image prune -f
+    secrets: inherit
+
+  summary:
+    name: Deployment Summary
+    runs-on: ubuntu-latest
+    needs: [release, build-and-push, deploy]
+    if: always() && github.ref_name == 'main' && needs.release.outputs.new_release_published == 'true'
+    steps:
+      - name: Deployment Summary
+        run: |
+          echo "## 🚀 Deployment Summary (bot)" >> $GITHUB_STEP_SUMMARY
+          echo "- **Version:** \`v${{ needs.release.outputs.new_release_version }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Deploy status:** \`${{ needs.deploy.result }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Image:** \`ghcr.io/lotso-trading/bot:${{ needs.release.outputs.new_release_version }}\`" >> $GITHUB_STEP_SUMMARY

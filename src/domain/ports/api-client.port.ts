@@ -1,4 +1,13 @@
-import type { ExecutedTrade, OpenPosition, RiskConfig, TargetTrader } from "@lotso-trading/shared";
+import type {
+    BatchWhaleTradeResolutionsInput,
+    ClosePositionInput,
+    ExecutedTrade,
+    OpenPosition,
+    RiskConfig,
+    TargetTrader,
+    UnresolvedWhaleTradeMarket,
+    WhaleTradeRecord,
+} from "@lotso-trading/shared";
 
 export interface IApiClientPort {
     getActiveTargets(): Promise<TargetTrader[]>;
@@ -7,14 +16,25 @@ export interface IApiClientPort {
     getAllOpenPositions(): Promise<OpenPosition[]>;
     getMetrics?(): Promise<{
         realizedPnlUsdc: number;
+        dailyRealizedPnlUsdc?: number;
+        peakRealizedPnlUsdc?: number;
         availableCashUsdc?: number;
         initialCapitalUsdc?: number;
         totalSettledPayoutUsdc?: number;
     } | null>;
     recordTrade(trade: ExecutedTrade): Promise<ExecutedTrade>;
+    hasExecutedTrade?(detectedTradeId: string, transactionHash?: string): Promise<boolean>;
+    recordWhaleTrade?(trade: WhaleTradeRecord): Promise<WhaleTradeRecord | null>;
+    getUnresolvedWhaleTradeMarkets?(limit?: number): Promise<UnresolvedWhaleTradeMarket[]>;
+    syncWhaleTradeResolutions?(
+        payload: BatchWhaleTradeResolutionsInput
+    ): Promise<{ updatedCount: number }>;
     getUnredeemedWinningPositions?(): Promise<OpenPosition[]>;
-    recordPositionRedeemed?(conditionId: string, txHash: string): Promise<void>;
-    triggerSettlement?(): Promise<number>;
-    sendHeartbeat(): Promise<void>;
+    recordPositionRedeemed?(
+        conditionId: string,
+        txHash: string
+    ): Promise<OpenPosition | null | undefined>;
+    closePosition?(conditionId: string, payload: ClosePositionInput): Promise<OpenPosition | null>;
+    sendHeartbeat(version?: string, dryRun?: boolean, liveBalanceUsdc?: number): Promise<void>;
     sendShutdown(): Promise<void>;
 }

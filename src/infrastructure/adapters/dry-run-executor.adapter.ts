@@ -1,6 +1,7 @@
 import type { DetectedTrade, ExecutedTrade, OpenPosition } from "@lotso-trading/shared";
-import axios from "axios";
-import type { IExecutorPort } from "../../domain/ports/executor.port.ts";
+import { fetchJson } from "../../common/http-client.ts";
+import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
+import type { ExecutionOptions, IExecutorPort } from "../../domain/ports/executor.port.ts";
 
 export class DryRunExecutorAdapter implements IExecutorPort {
     private simulatedBalanceUsdc: number;
@@ -46,12 +47,12 @@ export class DryRunExecutorAdapter implements IExecutorPort {
 
     async getCurrentBestPrice(conditionId: string, side: "BUY" | "SELL"): Promise<number | null> {
         try {
-            const res = await axios.get<{ price?: string | number }>(`${this.clobApiUrl}/price`, {
+            const data = await fetchJson<{ price?: string | number }>(`${this.clobApiUrl}/price`, {
                 params: { token_id: conditionId, side: side.toLowerCase() },
-                timeout: 3000,
+                timeoutMs: 3000,
             });
-            if (res.data?.price) {
-                return Number(res.data.price);
+            if (data?.price) {
+                return Number(data.price);
             }
         } catch (_err: unknown) {
             // Si le carnet est momentanément indisponible, on renvoie null
@@ -59,9 +60,16 @@ export class DryRunExecutorAdapter implements IExecutorPort {
         return null;
     }
 
-    async executeBuy(trade: DetectedTrade, sizeUsdc: number): Promise<ExecutedTrade> {
+    async executeBuy(
+        trade: DetectedTrade,
+        sizeUsdc: number,
+        options?: ExecutionOptions
+    ): Promise<ExecutedTrade> {
+        const priceTokenId = trade.assetAddress || trade.conditionId;
         const marketPrice =
-            (await this.getCurrentBestPrice(trade.conditionId, "BUY")) ?? trade.price;
+            options?.currentMarketPrice ??
+            (await this.getCurrentBestPrice(priceTokenId, "BUY")) ??
+            trade.price;
         // Simulation d'un micro-slippage de marché (0.2%)
         const executedPrice = Math.min(0.99, marketPrice * 1.002);
         const shares = Math.floor((sizeUsdc / executedPrice) * 100) / 100;
@@ -75,10 +83,12 @@ export class DryRunExecutorAdapter implements IExecutorPort {
             detectedTradeId: trade.id,
             targetAddress: trade.targetAddress,
             conditionId: trade.conditionId,
+            assetAddress: trade.assetAddress,
             marketSlug: trade.marketSlug,
             eventSlug: trade.eventSlug,
             marketQuestion: trade.marketQuestion,
             outcomeLabel: trade.outcomeLabel,
+            ...pickMarketOptionFields(trade as Partial<MarketOptionFields>),
             endDate: trade.endDate,
             side: "BUY",
             targetPrice: trade.price,
@@ -86,6 +96,8 @@ export class DryRunExecutorAdapter implements IExecutorPort {
             slippagePercent,
             shares,
             costUsdc: actualCost,
+            whaleShares: trade.sizeShares,
+            whaleSizeUsdc: trade.sizeUsdc,
             status: "FILLED",
             isDryRun: true,
             executedAt: Date.now(),
@@ -108,10 +120,12 @@ export class DryRunExecutorAdapter implements IExecutorPort {
             detectedTradeId: `exit_${position.conditionId}_${Date.now()}`,
             targetAddress,
             conditionId: position.conditionId,
+            assetAddress: position.assetAddress,
             marketSlug: position.marketSlug,
             eventSlug: position.eventSlug,
             marketQuestion: position.marketQuestion,
             outcomeLabel: position.outcomeLabel,
+            ...pickMarketOptionFields(position as Partial<MarketOptionFields>),
             side: "SELL",
             targetPrice: marketPrice,
             executedPrice,

@@ -1,3 +1,9 @@
+import {
+    type OrderSizingSimulationInput,
+    type OrderSizingSimulationResult,
+    simulateOrderDecision,
+} from "@lotso-trading/shared";
+
 export class CalculatePositionSizeUseCase {
     calculate(
         availableBalanceUsdc: number,
@@ -11,7 +17,7 @@ export class CalculatePositionSizeUseCase {
             return 0;
         }
 
-        const effectiveWeight = Math.max(0.1, weightMultiplier);
+        const effectiveWeight = Math.max(0.01, weightMultiplier);
         let targetAllocation = availableBalanceUsdc * balancePercent * effectiveWeight;
 
         // Plancher dynamique pour petits portefeuilles (ex: 50 USDC)
@@ -25,6 +31,7 @@ export class CalculatePositionSizeUseCase {
         if (targetMaxCap !== undefined && targetMaxCap > 0) {
             finalAmount = Math.min(finalAmount, targetMaxCap);
         }
+        finalAmount = Math.min(finalAmount, availableBalanceUsdc);
 
         // Minimum d'ordre sur Polymarket (1.0 USDC)
         if (finalAmount < 1.0) {
@@ -33,5 +40,9 @@ export class CalculatePositionSizeUseCase {
 
         // Arrondi à 2 décimales pour les USDC
         return Math.floor(finalAmount * 100) / 100;
+    }
+
+    calculateWithDecision(input: OrderSizingSimulationInput): OrderSizingSimulationResult {
+        return simulateOrderDecision(input);
     }
 }
