@@ -1,6 +1,8 @@
 import {
     type BatchWhaleTradeResolutionsInput,
+    type BotRuntimeSecretsConfig,
     type ClosePositionInput,
+    type CreateBotLogInput,
     DEFAULT_RISK_CONFIG,
     type ExecutedTrade,
     type OpenPosition,
@@ -9,10 +11,15 @@ import {
     type UnresolvedWhaleTradeMarket,
     type WhaleTradeRecord,
 } from "@lotso-trading/shared";
+import { BotHmacSigner } from "../../common/bot-hmac.ts";
 import { type FetchJsonOptions, fetchJson } from "../../common/http-client.ts";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
 
+const MAX_LOG_BATCH_API_LIMIT = 100;
+
 export class ApiBackendClientAdapter implements IApiClientPort {
+    private readonly normalizedBaseUrl: string;
+    private readonly hmacSigner: BotHmacSigner;
     private lastKnownPositions: OpenPosition[] = [];
     private lastKnownTargets: TargetTrader[] = [];
     private cachedBotConfig: { value: RiskConfig; fetchedAt: number } | null = null;
@@ -30,11 +37,14 @@ export class ApiBackendClientAdapter implements IApiClientPort {
     } | null> | null = null;
 
     constructor(
-        private readonly baseUrl: string,
-        private readonly botApiKey?: string,
+        baseUrl: string,
+        botApiKey?: string,
         private readonly configCacheTtlMs = 5_000,
         private readonly wsConfigCacheTtlMs = 60_000
-    ) {}
+    ) {
+        this.normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, "");
+        this.hmacSigner = new BotHmacSigner(botApiKey);
+    }
 
     setWsConnected(connected: boolean): void {
         this.wsConfigSynced = connected;
@@ -54,17 +64,32 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         this.cachedBotConfig = null;
     }
 
-    private buildRequestOptions(options: FetchJsonOptions = {}): FetchJsonOptions {
-        if (!this.botApiKey) {
-            return options;
+    private async fetchSignedJson<T>(url: string, options: FetchJsonOptions = {}): Promise<T> {
+        if (!this.hmacSigner.isEnabled()) {
+            return await fetchJson<T>(url, options);
         }
-        return {
+
+        const authHeaders = await this.hmacSigner.buildHeaders(options.method ?? "GET", url);
+        return await fetchJson<T>(url, {
             ...options,
             headers: {
                 ...(options.headers || {}),
-                "x-bot-api-key": this.botApiKey,
+                ...authHeaders,
             },
-        };
+        });
+    }
+
+    async getRuntimeConfig(): Promise<BotRuntimeSecretsConfig> {
+        const res = await this.fetchSignedJson<{
+            success: boolean;
+            data?: BotRuntimeSecretsConfig;
+        }>(`${this.normalizedBaseUrl}/api/bot-runtime/config`, { timeoutMs: 5000 });
+        if (!res?.success || !res.data) {
+            throw new Error(
+                "[ApiClient] Réponse invalide reçue depuis GET /api/bot-runtime/config"
+            );
+        }
+        return res.data;
     }
 
     async getActiveTargets(): Promise<TargetTrader[]> {
@@ -74,10 +99,10 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
         const pending = (async (): Promise<TargetTrader[]> => {
             try {
-                const payload = await fetchJson<{ success: boolean; data: TargetTrader[] }>(
-                    `${this.baseUrl}/api/targets`,
-                    this.buildRequestOptions({ timeoutMs: 5000 })
-                );
+                const payload = await this.fetchSignedJson<{
+                    success: boolean;
+                    data: TargetTrader[];
+                }>(`${this.normalizedBaseUrl}/api/bot-runtime/targets`, { timeoutMs: 5000 });
                 if (payload?.success && Array.isArray(payload.data)) {
                     this.lastKnownTargets = payload.data.filter((t) => t.enabled);
                     return this.lastKnownTargets;
@@ -116,10 +141,10 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
         const pending = (async (): Promise<RiskConfig> => {
             try {
-                const res = await fetchJson<{
+                const res = await this.fetchSignedJson<{
                     success: boolean;
                     data: RiskConfig;
-                }>(`${this.baseUrl}/api/config`, this.buildRequestOptions({ timeoutMs: 5000 }));
+                }>(`${this.normalizedBaseUrl}/api/config`, { timeoutMs: 5000 });
                 if (res?.success && res.data) {
                     this.cachedBotConfig = { value: res.data, fetchedAt: Date.now() };
                     return res.data;
@@ -147,6 +172,21 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         return await pending;
     }
 
+    async sendLogsBatch(entries: CreateBotLogInput[]): Promise<void> {
+        if (entries.length === 0) {
+            return;
+        }
+
+        for (let offset = 0; offset < entries.length; offset += MAX_LOG_BATCH_API_LIMIT) {
+            const chunk = entries.slice(offset, offset + MAX_LOG_BATCH_API_LIMIT);
+            await this.fetchSignedJson(`${this.normalizedBaseUrl}/api/logs/bot`, {
+                method: "POST",
+                body: { entries: chunk },
+                timeoutMs: 5000,
+            });
+        }
+    }
+
     async sendHeartbeat(
         version?: string,
         dryRun?: boolean,
@@ -163,10 +203,11 @@ export class ApiBackendClientAdapter implements IApiClientPort {
             ) {
                 payload.liveBalanceUsdc = liveBalanceUsdc;
             }
-            await fetchJson(
-                `${this.baseUrl}/api/config/heartbeat`,
-                this.buildRequestOptions({ method: "POST", body: payload, timeoutMs: 3000 })
-            );
+            await this.fetchSignedJson(`${this.normalizedBaseUrl}/api/config/heartbeat`, {
+                method: "POST",
+                body: payload,
+                timeoutMs: 3000,
+            });
         } catch (_err: unknown) {
             // Ignoré si l'API est temporairement indisponible
         }
@@ -174,10 +215,11 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
     async sendShutdown(): Promise<void> {
         try {
-            await fetchJson(
-                `${this.baseUrl}/api/config/shutdown`,
-                this.buildRequestOptions({ method: "POST", body: {}, timeoutMs: 2000 })
-            );
+            await this.fetchSignedJson(`${this.normalizedBaseUrl}/api/config/shutdown`, {
+                method: "POST",
+                body: {},
+                timeoutMs: 2000,
+            });
         } catch (_err: unknown) {
             // Ignoré lors de la fermeture
         }
@@ -190,9 +232,9 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
         const pending = (async (): Promise<OpenPosition[]> => {
             try {
-                const res = await fetchJson<{ success: boolean; data: OpenPosition[] }>(
-                    `${this.baseUrl}/api/positions`,
-                    this.buildRequestOptions({ timeoutMs: 5000 })
+                const res = await this.fetchSignedJson<{ success: boolean; data: OpenPosition[] }>(
+                    `${this.normalizedBaseUrl}/api/positions`,
+                    { timeoutMs: 5000 }
                 );
                 if (res?.success && Array.isArray(res.data)) {
                     this.lastKnownPositions = res.data;
@@ -233,7 +275,7 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
         const pending = (async () => {
             try {
-                const res = await fetchJson<{
+                const res = await this.fetchSignedJson<{
                     success: boolean;
                     data?: {
                         realizedPnlUsdc: number;
@@ -243,7 +285,7 @@ export class ApiBackendClientAdapter implements IApiClientPort {
                         initialCapitalUsdc?: number;
                         totalSettledPayoutUsdc?: number;
                     };
-                }>(`${this.baseUrl}/api/metrics`, this.buildRequestOptions({ timeoutMs: 5000 }));
+                }>(`${this.normalizedBaseUrl}/api/metrics`, { timeoutMs: 5000 });
                 if (res?.success && res.data) {
                     return res.data;
                 }
@@ -261,17 +303,17 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
     async hasExecutedTrade(detectedTradeId: string, transactionHash?: string): Promise<boolean> {
         try {
-            const res = await fetchJson<{ success: boolean; data?: { exists?: boolean } }>(
-                `${this.baseUrl}/api/trades/exists`,
-                this.buildRequestOptions({
-                    params: {
-                        detectedTradeId,
-                        ...(transactionHash ? { transactionHash } : {}),
-                        isDryRun: "false",
-                    },
-                    timeoutMs: 4000,
-                })
-            );
+            const res = await this.fetchSignedJson<{
+                success: boolean;
+                data?: { exists?: boolean };
+            }>(`${this.normalizedBaseUrl}/api/trades/exists`, {
+                params: {
+                    detectedTradeId,
+                    ...(transactionHash ? { transactionHash } : {}),
+                    isDryRun: "false",
+                },
+                timeoutMs: 4000,
+            });
             return Boolean(res?.data?.exists);
         } catch (err: unknown) {
             console.warn(
@@ -284,9 +326,9 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
     async recordTrade(trade: ExecutedTrade): Promise<ExecutedTrade> {
         try {
-            const res = await fetchJson<{ success: boolean; data: ExecutedTrade }>(
-                `${this.baseUrl}/api/trades`,
-                this.buildRequestOptions({ method: "POST", body: trade, timeoutMs: 5000 })
+            const res = await this.fetchSignedJson<{ success: boolean; data: ExecutedTrade }>(
+                `${this.normalizedBaseUrl}/api/trades`,
+                { method: "POST", body: trade, timeoutMs: 5000 }
             );
             if (res?.success && res.data) {
                 return res.data;
@@ -300,9 +342,9 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
     async getUnredeemedWinningPositions(): Promise<OpenPosition[]> {
         try {
-            const res = await fetchJson<{ success: boolean; data: OpenPosition[] }>(
-                `${this.baseUrl}/api/positions/unredeemed`,
-                this.buildRequestOptions({ timeoutMs: 5000 })
+            const res = await this.fetchSignedJson<{ success: boolean; data: OpenPosition[] }>(
+                `${this.normalizedBaseUrl}/api/positions/unredeemed`,
+                { timeoutMs: 5000 }
             );
             if (res?.success && Array.isArray(res.data)) {
                 return res.data;
@@ -319,13 +361,13 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         txHash: string
     ): Promise<OpenPosition | null> {
         try {
-            const res = await fetchJson<{ success: boolean; data?: OpenPosition }>(
-                `${this.baseUrl}/api/positions/${conditionId}/redeem`,
-                this.buildRequestOptions({
+            const res = await this.fetchSignedJson<{ success: boolean; data?: OpenPosition }>(
+                `${this.normalizedBaseUrl}/api/positions/${conditionId}/redeem`,
+                {
                     method: "POST",
                     body: { txHash },
                     timeoutMs: 5000,
-                })
+                }
             );
             return res?.data ?? null;
         } catch (err: unknown) {
@@ -342,10 +384,14 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         payload: ClosePositionInput
     ): Promise<OpenPosition | null> {
         try {
-            const res = await fetchJson<{ success: boolean; data?: OpenPosition | null }>(
-                `${this.baseUrl}/api/positions/${conditionId}/close`,
-                this.buildRequestOptions({ method: "POST", body: payload, timeoutMs: 8000 })
-            );
+            const res = await this.fetchSignedJson<{
+                success: boolean;
+                data?: OpenPosition | null;
+            }>(`${this.normalizedBaseUrl}/api/positions/${conditionId}/close`, {
+                method: "POST",
+                body: payload,
+                timeoutMs: 8000,
+            });
             return res?.data ?? null;
         } catch (err: unknown) {
             console.warn(
@@ -358,9 +404,9 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
     async recordWhaleTrade(trade: WhaleTradeRecord): Promise<WhaleTradeRecord | null> {
         try {
-            const res = await fetchJson<{ success: boolean; data?: WhaleTradeRecord }>(
-                `${this.baseUrl}/api/whale-trades`,
-                this.buildRequestOptions({ method: "POST", body: trade, timeoutMs: 5000 })
+            const res = await this.fetchSignedJson<{ success: boolean; data?: WhaleTradeRecord }>(
+                `${this.normalizedBaseUrl}/api/whale-trades`,
+                { method: "POST", body: trade, timeoutMs: 5000 }
             );
             return res?.data ?? null;
         } catch (err: unknown) {
@@ -371,16 +417,13 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
     async getUnresolvedWhaleTradeMarkets(limit = 30): Promise<UnresolvedWhaleTradeMarket[]> {
         try {
-            const res = await fetchJson<{
+            const res = await this.fetchSignedJson<{
                 success: boolean;
                 data?: UnresolvedWhaleTradeMarket[];
-            }>(
-                `${this.baseUrl}/api/whale-trades/unresolved-markets`,
-                this.buildRequestOptions({
-                    params: { limit },
-                    timeoutMs: 5000,
-                })
-            );
+            }>(`${this.normalizedBaseUrl}/api/whale-trades/unresolved-markets`, {
+                params: { limit },
+                timeoutMs: 5000,
+            });
             return Array.isArray(res?.data) ? res.data : [];
         } catch (err: unknown) {
             console.warn("[ApiClient] Erreur récupération marchés ouverts des baleines:", err);
@@ -392,13 +435,14 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         payload: BatchWhaleTradeResolutionsInput
     ): Promise<{ updatedCount: number }> {
         try {
-            const res = await fetchJson<{
+            const res = await this.fetchSignedJson<{
                 success: boolean;
                 data?: { updatedCount: number };
-            }>(
-                `${this.baseUrl}/api/whale-trades/resolutions`,
-                this.buildRequestOptions({ method: "POST", body: payload, timeoutMs: 8000 })
-            );
+            }>(`${this.normalizedBaseUrl}/api/whale-trades/resolutions`, {
+                method: "POST",
+                body: payload,
+                timeoutMs: 8000,
+            });
             return res?.data ?? { updatedCount: 0 };
         } catch (err: unknown) {
             console.warn("[ApiClient] Erreur synchronisation résolutions des baleines:", err);

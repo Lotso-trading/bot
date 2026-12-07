@@ -1,14 +1,27 @@
 import type { RiskConfig } from "@lotso-trading/shared";
 import { WebSocket as WsClient } from "ws";
+import { BotHmacSigner } from "../../common/bot-hmac.ts";
 
 interface WsEventMessage {
     event?: string;
     data?: unknown;
 }
 
+export interface WsClientLike {
+    on(event: string, listener: (...args: unknown[]) => void): unknown;
+    send(data: string): void;
+    close(): void;
+}
+
+export type WsClientFactory = (
+    url: string,
+    options?: { headers?: Record<string, string> }
+) => WsClientLike;
+
 export type ConnectCallback = () => void | Promise<void>;
 export type TargetChangeCallback = () => void | Promise<void>;
 export type ConfigChangeCallback = (config: RiskConfig) => void | Promise<void>;
+export type SystemConfigChangeCallback = () => void | Promise<void>;
 export type PositionClosedCallback = (data: {
     conditionId: string;
     closeReason?: string;
@@ -17,7 +30,9 @@ export type PositionClosedCallback = (data: {
 export type CheckResolutionsCallback = () => void | Promise<void>;
 
 export class ApiWebSocketClientAdapter {
-    private socket: WsClient | null = null;
+    private readonly hmacSigner: BotHmacSigner;
+    private readonly createSocket: WsClientFactory;
+    private socket: WsClientLike | null = null;
     private isRunning = false;
     private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     private reconnectAttempts = 0;
@@ -25,6 +40,7 @@ export class ApiWebSocketClientAdapter {
     private disconnectCallbacks: Set<ConnectCallback> = new Set();
     private targetChangeCallbacks: Set<TargetChangeCallback> = new Set();
     private configChangeCallbacks: Set<ConfigChangeCallback> = new Set();
+    private systemConfigChangeCallbacks: Set<SystemConfigChangeCallback> = new Set();
     private positionClosedCallbacks: Set<PositionClosedCallback> = new Set();
     private checkResolutionsCallbacks: Set<CheckResolutionsCallback> = new Set();
 
@@ -32,15 +48,21 @@ export class ApiWebSocketClientAdapter {
         private readonly wsUrl: string,
         private readonly botVersion?: string,
         private readonly dryRun?: boolean,
-        private readonly botApiKey?: string
-    ) {}
+        botApiKey?: string,
+        socketFactory?: WsClientFactory
+    ) {
+        this.hmacSigner = new BotHmacSigner(botApiKey);
+        this.createSocket =
+            socketFactory ??
+            ((url, options) => new WsClient(url, options) as unknown as WsClientLike);
+    }
 
     connect(): void {
         this.isRunning = true;
-        this.initSocket();
+        void this.initSocket();
     }
 
-    private initSocket(): void {
+    private async initSocket(): Promise<void> {
         if (!this.isRunning) return;
 
         try {
@@ -54,11 +76,13 @@ export class ApiWebSocketClientAdapter {
                 ? `${this.wsUrl}&role=bot${versionParam}${dryRunParam}`
                 : `${this.wsUrl}?role=bot${versionParam}${dryRunParam}`;
 
-            const wsOptions = this.botApiKey
-                ? { headers: { "x-bot-api-key": this.botApiKey } }
-                : undefined;
+            const authHeaders = await this.hmacSigner.buildHeaders("GET", url);
+            if (!this.isRunning) return;
 
-            this.socket = new WsClient(url, wsOptions);
+            const wsOptions =
+                Object.keys(authHeaders).length > 0 ? { headers: authHeaders } : undefined;
+
+            this.socket = this.createSocket(url, wsOptions);
 
             this.socket.on("open", () => {
                 this.reconnectAttempts = 0;
@@ -99,6 +123,11 @@ export class ApiWebSocketClientAdapter {
                     } else if (payload.event === "config:updated" && payload.data) {
                         for (const cb of this.configChangeCallbacks) {
                             await cb(payload.data as RiskConfig);
+                        }
+                    } else if (payload.event === "system-config:updated") {
+                        console.log("[BotWsClient] Événement system-config:updated reçu");
+                        for (const cb of this.systemConfigChangeCallbacks) {
+                            await cb();
                         }
                     } else if (payload.event === "position:closed" && payload.data) {
                         const data = payload.data as {
@@ -176,6 +205,13 @@ export class ApiWebSocketClientAdapter {
         };
     }
 
+    onSystemConfigChange(callback: SystemConfigChangeCallback): () => void {
+        this.systemConfigChangeCallbacks.add(callback);
+        return () => {
+            this.systemConfigChangeCallbacks.delete(callback);
+        };
+    }
+
     onPositionClosed(callback: PositionClosedCallback): () => void {
         this.positionClosedCallbacks.add(callback);
         return () => {
@@ -217,7 +253,7 @@ export class ApiWebSocketClientAdapter {
         if (this.reconnectTimer !== null || !this.isRunning) return;
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = null;
-            this.initSocket();
+            void this.initSocket();
         }, delayMs);
     }
 }

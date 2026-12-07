@@ -1,6 +1,8 @@
 import type {
     BatchWhaleTradeResolutionsInput,
+    BotRuntimeSecretsConfig,
     ClosePositionInput,
+    CreateBotLogInput,
     ExecutedTrade,
     OpenPosition,
     RiskConfig,
@@ -12,6 +14,7 @@ import type {
 export interface IApiClientPort {
     getActiveTargets(): Promise<TargetTrader[]>;
     getBotConfig(): Promise<RiskConfig>;
+    getRuntimeConfig?(): Promise<BotRuntimeSecretsConfig>;
     getOpenPosition(conditionId: string): Promise<OpenPosition | null>;
     getAllOpenPositions(): Promise<OpenPosition[]>;
     getMetrics?(): Promise<{
@@ -37,4 +40,5 @@ export interface IApiClientPort {
     closePosition?(conditionId: string, payload: ClosePositionInput): Promise<OpenPosition | null>;
     sendHeartbeat(version?: string, dryRun?: boolean, liveBalanceUsdc?: number): Promise<void>;
     sendShutdown(): Promise<void>;
+    sendLogsBatch?(entries: CreateBotLogInput[]): Promise<void>;
 }
