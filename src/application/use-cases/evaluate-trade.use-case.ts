@@ -75,9 +75,11 @@ export class EvaluateTradeUseCase {
             return preCheck;
         }
 
+        const rules = resolveEffectiveTargetRules(riskConfig, target);
+
         // 2. Si le prix du carnet n'est pas disponible : mode strict ou tolérant
         if (currentMarketPrice === null) {
-            if (riskConfig.rejectWhenOrderbookUnavailable) {
+            if (rules.rejectWhenOrderbookUnavailable) {
                 return {
                     isValid: false,
                     reason: "PRIX_CARNET_INDISPONIBLE (Prix du carnet CLOB introuvable — rejet strict activé)",
@@ -92,10 +94,10 @@ export class EvaluateTradeUseCase {
         // 3. Calcul du slippage pour un BUY
         if (trade.side === "BUY") {
             const slippage = ((currentMarketPrice - trade.price) / trade.price) * 100;
-            if (slippage > riskConfig.maxSlippagePercent) {
+            if (slippage > rules.maxSlippagePercent) {
                 return {
                     isValid: false,
-                    reason: `SLIPPAGE_EXCESSIF (Slippage: +${slippage.toFixed(2)}% > Max: +${riskConfig.maxSlippagePercent.toFixed(2)}%)`,
+                    reason: `SLIPPAGE_EXCESSIF (Slippage: +${slippage.toFixed(2)}% > Max: +${rules.maxSlippagePercent.toFixed(2)}%)`,
                 };
             }
             return {
@@ -106,10 +108,10 @@ export class EvaluateTradeUseCase {
 
         // 4. Calcul du slippage pour un SELL
         const sellSlippage = ((trade.price - currentMarketPrice) / trade.price) * 100;
-        if (sellSlippage > riskConfig.maxSlippagePercent) {
+        if (sellSlippage > rules.maxSlippagePercent) {
             return {
                 isValid: false,
-                reason: `SLIPPAGE_VENTE_EXCESSIF (Slippage: -${sellSlippage.toFixed(2)}% > Max: ${riskConfig.maxSlippagePercent.toFixed(2)}%)`,
+                reason: `SLIPPAGE_VENTE_EXCESSIF (Slippage: -${sellSlippage.toFixed(2)}% > Max: ${rules.maxSlippagePercent.toFixed(2)}%)`,
             };
         }
 
