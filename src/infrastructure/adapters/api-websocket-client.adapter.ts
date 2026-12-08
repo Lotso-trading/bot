@@ -1,4 +1,4 @@
-import type { RiskConfig } from "@lotso-trading/shared";
+import type { OpenPosition, RiskConfig } from "@lotso-trading/shared";
 import { WebSocket as WsClient } from "ws";
 import { BotHmacSigner } from "../../common/bot-hmac.ts";
 
@@ -26,6 +26,8 @@ export type PositionClosedCallback = (data: {
     conditionId: string;
     closeReason?: string;
     settledPayoutUsdc?: number;
+    isDryRun?: boolean;
+    position?: OpenPosition;
 }) => void | Promise<void>;
 export type CheckResolutionsCallback = () => void | Promise<void>;
 
@@ -138,6 +140,8 @@ export class ApiWebSocketClientAdapter {
                             conditionId: string;
                             closeReason?: string;
                             settledPayoutUsdc?: number;
+                            isDryRun?: boolean;
+                            position?: OpenPosition;
                         };
                         for (const cb of this.positionClosedCallbacks) {
                             await cb(data);

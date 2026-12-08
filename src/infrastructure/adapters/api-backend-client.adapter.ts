@@ -20,21 +20,24 @@ const MAX_LOG_BATCH_API_LIMIT = 100;
 export class ApiBackendClientAdapter implements IApiClientPort {
     private readonly normalizedBaseUrl: string;
     private readonly hmacSigner: BotHmacSigner;
-    private lastKnownPositions: OpenPosition[] = [];
+    private lastKnownPositionsByMode = new Map<"all" | "true" | "false", OpenPosition[]>();
     private lastKnownTargets: TargetTrader[] = [];
     private cachedBotConfig: { value: RiskConfig; fetchedAt: number } | null = null;
     private wsConfigSynced = false;
     private targetsInFlight: Promise<TargetTrader[]> | null = null;
     private configInFlight: Promise<RiskConfig> | null = null;
-    private positionsInFlight: Promise<OpenPosition[]> | null = null;
-    private metricsInFlight: Promise<{
-        realizedPnlUsdc: number;
-        dailyRealizedPnlUsdc?: number;
-        peakRealizedPnlUsdc?: number;
-        availableCashUsdc?: number;
-        initialCapitalUsdc?: number;
-        totalSettledPayoutUsdc?: number;
-    } | null> | null = null;
+    private positionsInFlight = new Map<"all" | "true" | "false", Promise<OpenPosition[]>>();
+    private metricsInFlight = new Map<
+        "default" | "true" | "false",
+        Promise<{
+            realizedPnlUsdc: number;
+            dailyRealizedPnlUsdc?: number;
+            peakRealizedPnlUsdc?: number;
+            availableCashUsdc?: number;
+            initialCapitalUsdc?: number;
+            totalSettledPayoutUsdc?: number;
+        } | null>
+    >();
 
     constructor(
         baseUrl: string,
@@ -225,43 +228,51 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         }
     }
 
-    async getAllOpenPositions(): Promise<OpenPosition[]> {
-        if (this.positionsInFlight) {
-            return await this.positionsInFlight;
+    async getAllOpenPositions(isDryRun?: boolean): Promise<OpenPosition[]> {
+        const modeKey: "all" | "true" | "false" =
+            typeof isDryRun === "boolean" ? (isDryRun ? "true" : "false") : "all";
+        const existingInFlight = this.positionsInFlight.get(modeKey);
+        if (existingInFlight) {
+            return await existingInFlight;
         }
 
         const pending = (async (): Promise<OpenPosition[]> => {
             try {
                 const res = await this.fetchSignedJson<{ success: boolean; data: OpenPosition[] }>(
                     `${this.normalizedBaseUrl}/api/positions`,
-                    { timeoutMs: 5000 }
+                    {
+                        ...(typeof isDryRun === "boolean"
+                            ? { params: { isDryRun: String(isDryRun) } }
+                            : {}),
+                        timeoutMs: 5000,
+                    }
                 );
                 if (res?.success && Array.isArray(res.data)) {
-                    this.lastKnownPositions = res.data;
+                    this.lastKnownPositionsByMode.set(modeKey, res.data);
                     return res.data;
                 }
-                return this.lastKnownPositions;
+                return this.lastKnownPositionsByMode.get(modeKey) ?? [];
             } catch (err: unknown) {
                 console.warn(
                     "[ApiClient] Échec de récupération des positions ouvertes (utilisation du cache de sécurité):",
                     err instanceof Error ? err.message : String(err)
                 );
-                return this.lastKnownPositions;
+                return this.lastKnownPositionsByMode.get(modeKey) ?? [];
             } finally {
-                this.positionsInFlight = null;
+                this.positionsInFlight.delete(modeKey);
             }
         })();
 
-        this.positionsInFlight = pending;
+        this.positionsInFlight.set(modeKey, pending);
         return await pending;
     }
 
-    async getOpenPosition(conditionId: string): Promise<OpenPosition | null> {
-        const positions = await this.getAllOpenPositions();
+    async getOpenPosition(conditionId: string, isDryRun?: boolean): Promise<OpenPosition | null> {
+        const positions = await this.getAllOpenPositions(isDryRun);
         return positions.find((p) => p.conditionId === conditionId) || null;
     }
 
-    async getMetrics(): Promise<{
+    async getMetrics(isDryRun?: boolean): Promise<{
         realizedPnlUsdc: number;
         dailyRealizedPnlUsdc?: number;
         peakRealizedPnlUsdc?: number;
@@ -269,8 +280,11 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         initialCapitalUsdc?: number;
         totalSettledPayoutUsdc?: number;
     } | null> {
-        if (this.metricsInFlight) {
-            return await this.metricsInFlight;
+        const modeKey: "default" | "true" | "false" =
+            typeof isDryRun === "boolean" ? (isDryRun ? "true" : "false") : "default";
+        const existingInFlight = this.metricsInFlight.get(modeKey);
+        if (existingInFlight) {
+            return await existingInFlight;
         }
 
         const pending = (async () => {
@@ -285,7 +299,12 @@ export class ApiBackendClientAdapter implements IApiClientPort {
                         initialCapitalUsdc?: number;
                         totalSettledPayoutUsdc?: number;
                     };
-                }>(`${this.normalizedBaseUrl}/api/metrics`, { timeoutMs: 5000 });
+                }>(`${this.normalizedBaseUrl}/api/metrics`, {
+                    ...(typeof isDryRun === "boolean"
+                        ? { params: { isDryRun: String(isDryRun) } }
+                        : {}),
+                    timeoutMs: 5000,
+                });
                 if (res?.success && res.data) {
                     return res.data;
                 }
@@ -293,11 +312,11 @@ export class ApiBackendClientAdapter implements IApiClientPort {
             } catch (_err: unknown) {
                 return null;
             } finally {
-                this.metricsInFlight = null;
+                this.metricsInFlight.delete(modeKey);
             }
         })();
 
-        this.metricsInFlight = pending;
+        this.metricsInFlight.set(modeKey, pending);
         return await pending;
     }
 
@@ -340,11 +359,16 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         }
     }
 
-    async getUnredeemedWinningPositions(): Promise<OpenPosition[]> {
+    async getUnredeemedWinningPositions(isDryRun?: boolean): Promise<OpenPosition[]> {
         try {
             const res = await this.fetchSignedJson<{ success: boolean; data: OpenPosition[] }>(
                 `${this.normalizedBaseUrl}/api/positions/unredeemed`,
-                { timeoutMs: 5000 }
+                {
+                    ...(typeof isDryRun === "boolean"
+                        ? { params: { isDryRun: String(isDryRun) } }
+                        : {}),
+                    timeoutMs: 5000,
+                }
             );
             if (res?.success && Array.isArray(res.data)) {
                 return res.data;
@@ -358,13 +382,17 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
     async recordPositionRedeemed(
         conditionId: string,
-        txHash: string
+        txHash: string,
+        isDryRun?: boolean
     ): Promise<OpenPosition | null> {
         try {
             const res = await this.fetchSignedJson<{ success: boolean; data?: OpenPosition }>(
                 `${this.normalizedBaseUrl}/api/positions/${conditionId}/redeem`,
                 {
                     method: "POST",
+                    ...(typeof isDryRun === "boolean"
+                        ? { params: { isDryRun: String(isDryRun) } }
+                        : {}),
                     body: { txHash },
                     timeoutMs: 5000,
                 }
@@ -381,7 +409,8 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
     async closePosition(
         conditionId: string,
-        payload: ClosePositionInput
+        payload: ClosePositionInput,
+        isDryRun?: boolean
     ): Promise<OpenPosition | null> {
         try {
             const res = await this.fetchSignedJson<{
@@ -389,6 +418,9 @@ export class ApiBackendClientAdapter implements IApiClientPort {
                 data?: OpenPosition | null;
             }>(`${this.normalizedBaseUrl}/api/positions/${conditionId}/close`, {
                 method: "POST",
+                ...(typeof isDryRun === "boolean"
+                    ? { params: { isDryRun: String(isDryRun) } }
+                    : {}),
                 body: payload,
                 timeoutMs: 8000,
             });

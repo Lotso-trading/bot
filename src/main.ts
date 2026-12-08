@@ -14,8 +14,8 @@ function sanitizeFallbackMessage(raw: string): string {
 }
 
 export interface GlobalErrorEventTarget {
-    addEventListener(type: string, listener: EventListenerOrEventListenerObject): void;
-    removeEventListener(type: string, listener: EventListenerOrEventListenerObject): void;
+    addEventListener(type: string, listener: (event: unknown) => void): void;
+    removeEventListener(type: string, listener: (event: unknown) => void): void;
 }
 
 /**
@@ -24,17 +24,20 @@ export interface GlobalErrorEventTarget {
  */
 export function registerGlobalErrorHandlers(
     getLogger: () => BotLogger | null,
-    target: GlobalErrorEventTarget = globalThis
+    target: GlobalErrorEventTarget = globalThis as unknown as GlobalErrorEventTarget
 ): () => void {
     let isHandlingGlobalError = false;
 
-    const handleRejection: EventListener = (event: Event) => {
+    const handleRejection = (event: unknown): void => {
         if (isHandlingGlobalError) return;
         isHandlingGlobalError = true;
         try {
-            const rejEvent = event as Event & { reason?: unknown };
-            rejEvent.preventDefault?.();
-            const reason = rejEvent.reason;
+            const rejEvent =
+                typeof event === "object" && event !== null
+                    ? (event as { reason?: unknown; preventDefault?: () => void })
+                    : undefined;
+            rejEvent?.preventDefault?.();
+            const reason = rejEvent && "reason" in rejEvent ? rejEvent.reason : event;
             const logger = getLogger();
             if (logger) {
                 logger.error("UNHANDLED_REJECTION", "Promesse rejetée non gérée", reason, {
@@ -52,15 +55,18 @@ export function registerGlobalErrorHandlers(
         }
     };
 
-    const handleError: EventListener = (event: Event) => {
+    const handleError = (event: unknown): void => {
         if (isHandlingGlobalError) return;
         isHandlingGlobalError = true;
         try {
-            const errEvent = event as Event & { error?: unknown; message?: string };
-            errEvent.preventDefault?.();
-            const errObj = errEvent.error;
+            const errEvent =
+                typeof event === "object" && event !== null
+                    ? (event as { error?: unknown; message?: unknown; preventDefault?: () => void })
+                    : undefined;
+            errEvent?.preventDefault?.();
+            const errObj = errEvent?.error;
             const rawMessage =
-                errEvent.message ||
+                (typeof errEvent?.message === "string" && errEvent.message) ||
                 (errObj instanceof Error
                     ? errObj.message
                     : String(errObj ?? "Erreur non interceptée"));
@@ -91,7 +97,7 @@ export function registerGlobalErrorHandlers(
 
 export async function bootstrapBot(
     deps?: BotRunnerDeps,
-    errorTarget: GlobalErrorEventTarget = globalThis
+    errorTarget: GlobalErrorEventTarget = globalThis as unknown as GlobalErrorEventTarget
 ): Promise<BotRunner> {
     const runner = new BotRunner(deps);
     const unregisterErrorHandlers = registerGlobalErrorHandlers(

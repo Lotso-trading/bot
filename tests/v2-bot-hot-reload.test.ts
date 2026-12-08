@@ -119,6 +119,8 @@ class MockWsClient {
             conditionId: string;
             closeReason?: string;
             settledPayoutUsdc?: number;
+            isDryRun?: boolean;
+            position?: OpenPosition;
         }) => void | Promise<void>
     >();
     private checkResolutionsCbs = new Set<() => void | Promise<void>>();
@@ -168,6 +170,8 @@ class MockWsClient {
             conditionId: string;
             closeReason?: string;
             settledPayoutUsdc?: number;
+            isDryRun?: boolean;
+            position?: OpenPosition;
         }) => void | Promise<void>
     ): () => void {
         this.positionClosedCbs.add(cb);
@@ -195,6 +199,8 @@ class MockWsClient {
         conditionId: string;
         closeReason?: string;
         settledPayoutUsdc?: number;
+        isDryRun?: boolean;
+        position?: OpenPosition;
     }): Promise<void> {
         for (const cb of this.positionClosedCbs) {
             await cb(data);
@@ -1125,6 +1131,7 @@ Deno.test("BotRunner - sérialise/coalesce les hot-reloads concurrents et bootst
                 updateTargets: () => {},
                 stop: () => Promise.resolve(),
             }),
+            backoff: { initialDelayMs: 1, maxDelayMs: 5, maxAttempts: 4 },
             registerSignalListeners: false,
             reconcileIntervalMs: 60_000,
         },
@@ -1165,4 +1172,295 @@ Deno.test("BotRunner - sérialise/coalesce les hot-reloads concurrents et bootst
         new ErrorEvent("error", { message: "After stop should not log to stopped runner" })
     );
     assertEquals(sentLogs.length, countBefore);
+});
+
+Deno.test("BotRunner.start - réessaie getBotConfig, getActiveTargets et sendHeartbeat avec backoff en cas d'échec transitoire", async () => {
+    let runtimeCalls = 0;
+    let configCalls = 0;
+    let targetsCalls = 0;
+    let heartbeatCalls = 0;
+
+    const apiClient: IApiClientPort = {
+        getRuntimeConfig: () => {
+            runtimeCalls++;
+            return Promise.resolve(makeRuntimeConfig());
+        },
+        getBotConfig: () => {
+            configCalls++;
+            if (configCalls === 1) {
+                return Promise.reject(new Error("Transient config timeout"));
+            }
+            return Promise.resolve({ ...DEFAULT_RISK_CONFIG, dryRun: true, isBotRunning: false });
+        },
+        getActiveTargets: () => {
+            targetsCalls++;
+            if (targetsCalls === 1) {
+                return Promise.reject(new Error("Transient targets timeout"));
+            }
+            return Promise.resolve([]);
+        },
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: () => Promise.resolve([]),
+        recordTrade: (t) => Promise.resolve(t),
+        sendHeartbeat: () => {
+            heartbeatCalls++;
+            if (heartbeatCalls === 1) {
+                return Promise.reject(new Error("Transient heartbeat timeout"));
+            }
+            return Promise.resolve();
+        },
+        sendShutdown: () => Promise.resolve(),
+    };
+
+    const wsClient = new MockWsClient();
+    const runner = await bootstrapBot(
+        {
+            bootstrapConfig: makeBootstrapConfig(),
+            apiClient,
+            wsClient,
+            createDryRunExecutor: () => makeExecutorMock("DRY", 1000),
+            createLiveExecutor: () => makeExecutorMock("LIVE", 500),
+            createNotifier: () =>
+                new DiscordWebhookAdapter(undefined, () =>
+                    Promise.resolve(new Response(null, { status: 204 }))
+                ),
+            createTracker: () => ({
+                start: () => Promise.resolve(),
+                updateTargets: () => {},
+                stop: () => Promise.resolve(),
+            }),
+            backoff: { initialDelayMs: 1, maxDelayMs: 5, maxAttempts: 4 },
+            registerSignalListeners: false,
+            reconcileIntervalMs: 60_000,
+        },
+        new EventTarget()
+    );
+
+    await runner.stop();
+
+    assertEquals(runtimeCalls, 1);
+    assertEquals(configCalls >= 2, true);
+    assertEquals(targetsCalls >= 2, true);
+    assertEquals(heartbeatCalls >= 2, true);
+});
+
+Deno.test("BotRunner - masque polygonRpcUrl / polygonWsRpcUrl personnalisés dans les logs et garde le RPC public intact", async () => {
+    const customHttpRpc = "https://polygon-mainnet.g.alchemy.com/v2/alchemySecretToken999";
+    const customWsRpc = "wss://polygon-ws.example.com/ws/wsSecretToken888?apiKey=paramSecret777";
+    const defaultHttpRpc = "https://polygon-bor-rpc.publicnode.com";
+
+    const sentLogs: CreateBotLogInput[] = [];
+    const apiClient: IApiClientPort = {
+        getRuntimeConfig: () =>
+            Promise.resolve(
+                makeRuntimeConfig({
+                    polygonRpcUrl: customHttpRpc,
+                    polygonWsRpcUrl: customWsRpc,
+                })
+            ),
+        getActiveTargets: () => Promise.resolve([]),
+        getBotConfig: () => Promise.resolve({ ...DEFAULT_RISK_CONFIG, dryRun: true }),
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: () => Promise.resolve([]),
+        recordTrade: (t) => Promise.resolve(t),
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+        sendLogsBatch: (entries) => {
+            sentLogs.push(...entries);
+            return Promise.resolve();
+        },
+    };
+
+    const botLogger = new BotLogger(
+        {
+            sendLogsBatch: async (entries) => {
+                await apiClient.sendLogsBatch?.(entries);
+            },
+        },
+        { consoleEcho: false, flushIntervalMs: 10_000 }
+    );
+
+    const eventTarget = new EventTarget();
+    const runner = await bootstrapBot(
+        {
+            bootstrapConfig: makeBootstrapConfig(),
+            apiClient,
+            wsClient: new MockWsClient(),
+            botLogger,
+            createDryRunExecutor: () => makeExecutorMock("DRY", 1000),
+            createLiveExecutor: () => makeExecutorMock("LIVE", 500),
+            createNotifier: () =>
+                new DiscordWebhookAdapter(undefined, () =>
+                    Promise.resolve(new Response(null, { status: 204 }))
+                ),
+            createTracker: () => ({
+                start: () => Promise.resolve(),
+                updateTargets: () => {},
+                stop: () => Promise.resolve(),
+            }),
+            backoff: { initialDelayMs: 1, maxDelayMs: 5, maxAttempts: 4 },
+            registerSignalListeners: false,
+            reconcileIntervalMs: 60_000,
+        },
+        eventTarget
+    );
+
+    eventTarget.dispatchEvent(
+        new ErrorEvent("error", {
+            message: `RPC fail ${customHttpRpc} & ${customWsRpc} (public ${defaultHttpRpc})`,
+        })
+    );
+
+    await runner.stop();
+
+    const errLog = sentLogs.find((l) => l.category === "UNCAUGHT_ERROR");
+    assertEquals(errLog !== undefined, true);
+    const loggedMessage = String(errLog?.message ?? "");
+    assertEquals(loggedMessage.includes("alchemySecretToken999"), false);
+    assertEquals(loggedMessage.includes("wsSecretToken888"), false);
+    assertEquals(loggedMessage.includes("paramSecret777"), false);
+    assertEquals(loggedMessage.includes(defaultHttpRpc), true);
+});
+
+Deno.test("BotRunner - route position:closed(isDryRun=true) vers dryRunExecutor en LIVE et buildDryRunExecutor isole les lectures", async () => {
+    const liveExec = makeExecutorMock("LIVE", 500);
+    const dryExec = makeExecutorMock("DRY", 1000);
+    const redeemedCalls: Array<{ conditionId: string; isDryRun?: boolean }> = [];
+    const getAllOpenPositionsCalls: Array<boolean | undefined> = [];
+    const getMetricsCalls: Array<boolean | undefined> = [];
+
+    let capturedOnTrade: OnTradeCallback | undefined;
+    const wsClient = new MockWsClient();
+
+    const simuTarget = makeTarget({
+        address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        simulationMode: true,
+    });
+
+    const apiClient: IApiClientPort = {
+        getRuntimeConfig: () => Promise.resolve(makeRuntimeConfig()),
+        getActiveTargets: () => Promise.resolve([simuTarget]),
+        getBotConfig: () =>
+            Promise.resolve({
+                ...DEFAULT_RISK_CONFIG,
+                dryRun: false,
+                isBotRunning: true,
+                sizingMode: "PERCENT_BALANCE",
+                balancePercentPerTrade: 0.1,
+                buyCooldownSeconds: 0,
+                simulatedBalanceUsdc: 300,
+            }),
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: (isDryRun) => {
+            getAllOpenPositionsCalls.push(isDryRun);
+            return Promise.resolve([]);
+        },
+        getMetrics: (isDryRun) => {
+            getMetricsCalls.push(isDryRun);
+            return Promise.resolve({
+                initialCapitalUsdc: 300,
+                realizedPnlUsdc: 0,
+                peakRealizedPnlUsdc: 0,
+                availableCashUsdc: 300,
+            });
+        },
+        recordTrade: (t) => Promise.resolve(t),
+        recordPositionRedeemed: (conditionId, _txHash, isDryRun) => {
+            redeemedCalls.push({ conditionId, isDryRun });
+            return Promise.resolve(null);
+        },
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+
+    // 1. Vérifier que wsClient.onPositionClosed({ isDryRun: true }) en mode LIVE utilise dryExec
+    const runnerCustomDry = await bootstrapBot(
+        {
+            bootstrapConfig: makeBootstrapConfig(),
+            apiClient,
+            wsClient,
+            createDryRunExecutor: () => dryExec,
+            createLiveExecutor: () => liveExec,
+            createNotifier: () =>
+                new DiscordWebhookAdapter(undefined, () =>
+                    Promise.resolve(new Response(null, { status: 204 }))
+                ),
+            createTracker: () => ({
+                start: () => Promise.resolve(),
+                updateTargets: () => {},
+                stop: () => Promise.resolve(),
+            }),
+            backoff: { initialDelayMs: 1, maxDelayMs: 5, maxAttempts: 4 },
+            registerSignalListeners: false,
+            reconcileIntervalMs: 60_000,
+        },
+        new EventTarget()
+    );
+
+    await wsClient.emitPositionClosed({
+        conditionId: CONDITION_ID,
+        closeReason: "RESOLVED_WIN",
+        isDryRun: true,
+    });
+    await runnerCustomDry.stop();
+
+    assertEquals(liveExec.redeems, []);
+    assertEquals(dryExec.redeems, [CONDITION_ID]);
+    assertEquals(redeemedCalls, [{ conditionId: CONDITION_ID, isDryRun: true }]);
+
+    // 2. Vérifier que buildDryRunExecutor par défaut interroge getMetrics(true) (et non global)
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (() =>
+        Promise.resolve(
+            new Response(
+                JSON.stringify({
+                    bids: [{ price: "0.49", size: "500" }],
+                    asks: [{ price: "0.50", size: "500" }],
+                }),
+                { status: 200, headers: { "content-type": "application/json" } }
+            )
+        )) as typeof globalThis.fetch;
+
+    try {
+        getAllOpenPositionsCalls.length = 0;
+        getMetricsCalls.length = 0;
+
+        const runnerDefaultDry = await bootstrapBot(
+            {
+                bootstrapConfig: makeBootstrapConfig(),
+                apiClient,
+                wsClient: new MockWsClient(),
+                createLiveExecutor: () => liveExec,
+                createNotifier: () =>
+                    new DiscordWebhookAdapter(undefined, () =>
+                        Promise.resolve(new Response(null, { status: 204 }))
+                    ),
+                createTracker: () => ({
+                    start: (_targets, onTrade) => {
+                        capturedOnTrade = onTrade;
+                        return Promise.resolve();
+                    },
+                    updateTargets: () => {},
+                    stop: () => Promise.resolve(),
+                }),
+                registerSignalListeners: false,
+                reconcileIntervalMs: 60_000,
+            },
+            new EventTarget()
+        );
+
+        await capturedOnTrade?.(
+            makeTrade({ id: "sim-built-dry", targetAddress: simuTarget.address })
+        );
+        await runnerDefaultDry.stop();
+
+        assertEquals(getMetricsCalls.every((v) => v === true) && getMetricsCalls.length > 0, true);
+        assertEquals(
+            getAllOpenPositionsCalls.every((v) => v === true) &&
+                getAllOpenPositionsCalls.length > 0,
+            true
+        );
+    } finally {
+        globalThis.fetch = origFetch;
+    }
 });

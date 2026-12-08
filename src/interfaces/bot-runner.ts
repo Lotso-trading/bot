@@ -131,6 +131,32 @@ function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
     });
 }
 
+const DEFAULT_POLYGON_RPC_URL = "https://polygon-bor-rpc.publicnode.com";
+
+function addCustomRpcUrlSecrets(secrets: string[], rawUrl?: string, defaultUrl?: string): void {
+    const trimmed = rawUrl?.trim();
+    if (!trimmed || (defaultUrl && trimmed === defaultUrl)) {
+        return;
+    }
+    secrets.push(trimmed);
+    try {
+        const parsed = new URL(trimmed);
+        for (const segment of parsed.pathname.split("/")) {
+            if (segment.length >= 12) {
+                secrets.push(segment);
+            }
+        }
+        for (const val of parsed.searchParams.values()) {
+            const v = val.trim();
+            if (v.length >= 8) {
+                secrets.push(v);
+            }
+        }
+    } catch {
+        // URL non standard : le masquage de l'URL complète suffit
+    }
+}
+
 function collectRedactedSecrets(
     bootstrap: BotBootstrapConfig,
     runtimeConfig?: BotRuntimeSecretsConfig
@@ -165,6 +191,9 @@ function collectRedactedSecrets(
             secrets.push(candidate.trim());
         }
     }
+
+    addCustomRpcUrlSecrets(secrets, runtimeConfig.polygonRpcUrl, DEFAULT_POLYGON_RPC_URL);
+    addCustomRpcUrlSecrets(secrets, runtimeConfig.polygonWsRpcUrl);
 
     return secrets;
 }
@@ -329,10 +358,19 @@ export class BotRunner {
             console.log("Configuration : Bootstrap minimal -> API /api/bot-runtime/config");
             console.log("=================================================");
 
-            const runtimeConfig = await this.fetchRuntimeConfigWithBackoff(
-                apiClient,
+            const startupSignal = this.stopAbortController.signal;
+            const runtimeConfig = await this.fetchWithBackoff(
+                "chargement de la configuration runtime",
+                () => {
+                    if (!apiClient.getRuntimeConfig) {
+                        throw new Error(
+                            "[BotRunner] IApiClientPort.getRuntimeConfig() est requis en v2"
+                        );
+                    }
+                    return apiClient.getRuntimeConfig();
+                },
                 botLogger,
-                this.stopAbortController.signal
+                startupSignal
             );
             if (!runtimeConfig || !this.isRunning) {
                 return;
@@ -341,11 +379,21 @@ export class BotRunner {
             this.runtimeConfig = runtimeConfig;
             botLogger.setRedactedSecrets(collectRedactedSecrets(bootstrap, runtimeConfig));
 
-            const [riskConfig] = await Promise.all([
-                apiClient.getBotConfig(),
-                this.refreshTargets(apiClient),
+            const [riskConfig, targetsLoaded] = await Promise.all([
+                this.fetchWithBackoff(
+                    "chargement de la configuration de risque",
+                    () => apiClient.getBotConfig(),
+                    botLogger,
+                    startupSignal
+                ),
+                this.fetchWithBackoff(
+                    "chargement des baleines cibles",
+                    () => this.refreshTargets(apiClient),
+                    botLogger,
+                    startupSignal
+                ),
             ]);
-            if (!this.isRunning) {
+            if (!riskConfig || targetsLoaded === null || !this.isRunning) {
                 return;
             }
             this.currentRiskConfig = riskConfig;
@@ -384,17 +432,29 @@ export class BotRunner {
                 riskConfig.dryRun ? dryRunExecutor : liveResolution.executor,
                 notifier,
                 riskConfig.dryRun,
-                botLogger
+                botLogger,
+                dryRunExecutor
             );
             this.autoRedeemUseCase = autoRedeemUseCase;
 
             const settlePositionsUseCase = new SettlePositionsUseCase(
                 apiClient,
-                runtimeConfig.polymarketClobApiUrl
+                runtimeConfig.polymarketClobApiUrl,
+                undefined,
+                undefined,
+                () => this.currentRiskConfig?.dryRun === false
             );
             this.settlePositionsUseCase = settlePositionsUseCase;
 
-            await this.syncLiveHeartbeat(true);
+            const heartbeatSynced = await this.fetchWithBackoff(
+                "synchronisation du heartbeat initial",
+                () => this.syncLiveHeartbeat(true),
+                botLogger,
+                startupSignal
+            );
+            if (heartbeatSynced === null || !this.isRunning) {
+                return;
+            }
 
             const wsClient =
                 this.deps.wsClient ??
@@ -452,6 +512,8 @@ export class BotRunner {
                 console.log("\n[BotRunner] Signal d'arrêt reçu, fermeture propre...");
             }
             this.isRunning = false;
+            this.pendingSystemConfigReload = false;
+            this.systemConfigReloadInQueue = false;
             this.stopAbortController?.abort();
             this.unregisterProcessSignalListeners();
 
@@ -530,15 +592,12 @@ export class BotRunner {
         await shutdown;
     }
 
-    private async fetchRuntimeConfigWithBackoff(
-        apiClient: IApiClientPort,
+    private async fetchWithBackoff<T>(
+        operationLabel: string,
+        fn: () => Promise<T>,
         botLogger: BotLogger,
         signal: AbortSignal
-    ): Promise<BotRuntimeSecretsConfig | null> {
-        if (!apiClient.getRuntimeConfig) {
-            throw new Error("[BotRunner] IApiClientPort.getRuntimeConfig() est requis en v2");
-        }
-
+    ): Promise<T | null> {
         const initialDelayMs = Math.max(1, this.deps.backoff?.initialDelayMs ?? 1_000);
         const maxDelayMs = Math.max(initialDelayMs, this.deps.backoff?.maxDelayMs ?? 30_000);
         const multiplier = Math.max(1, this.deps.backoff?.multiplier ?? 2);
@@ -548,7 +607,7 @@ export class BotRunner {
         let attempt = 0;
         while (this.isRunning && !signal.aborted) {
             try {
-                return await apiClient.getRuntimeConfig();
+                return await fn();
             } catch (err: unknown) {
                 if (!this.isRunning || signal.aborted) {
                     return null;
@@ -557,9 +616,9 @@ export class BotRunner {
                 if (attempt >= maxAttempts) {
                     botLogger.critical(
                         "BOOTSTRAP_FAILED",
-                        "Impossible de charger la configuration runtime depuis l'API",
+                        `Impossible de terminer '${operationLabel}' auprès de l'API`,
                         err,
-                        { details: { attempt } }
+                        { details: { attempt, operationLabel } }
                     );
                     throw err;
                 }
@@ -570,10 +629,11 @@ export class BotRunner {
                 );
                 botLogger.warn(
                     "BOOTSTRAP_RETRY",
-                    `API indisponible lors du chargement de la configuration (tentative #${attempt}), nouvelle tentative dans ${delayMs}ms`,
+                    `API indisponible lors de '${operationLabel}' (tentative #${attempt}), nouvelle tentative dans ${delayMs}ms`,
                     {
                         attempt,
                         delayMs,
+                        operationLabel,
                         error: err instanceof Error ? err.message : String(err),
                     }
                 );
@@ -603,9 +663,9 @@ export class BotRunner {
         return new DryRunExecutorAdapter(
             runtimeConfig.polymarketClobApiUrl,
             riskConfig.simulatedBalanceUsdc ?? 1000.0,
-            () => apiClient.getAllOpenPositions(),
+            () => apiClient.getAllOpenPositions(true),
             async () => {
-                const m = await apiClient.getMetrics?.();
+                const m = await apiClient.getMetrics?.(true);
                 return m?.availableCashUsdc;
             }
         );
@@ -758,22 +818,22 @@ export class BotRunner {
         );
 
         unsubs.push(
-            wsClient.onSystemConfigChange(async () => {
+            wsClient.onSystemConfigChange(() => {
                 this.pendingSystemConfigReload = true;
                 if (this.systemConfigReloadInQueue) {
-                    return;
+                    return Promise.resolve();
                 }
                 this.systemConfigReloadInQueue = true;
-                try {
-                    await this.enqueueConfigTransition(async () => {
+                return this.enqueueConfigTransition(async () => {
+                    try {
                         while (this.pendingSystemConfigReload && this.isRunning) {
                             this.pendingSystemConfigReload = false;
                             await this.applySystemConfigReload();
                         }
-                    });
-                } finally {
-                    this.systemConfigReloadInQueue = false;
-                }
+                    } finally {
+                        this.systemConfigReloadInQueue = false;
+                    }
+                });
             })
         );
 
@@ -813,7 +873,16 @@ export class BotRunner {
                     console.log(
                         `\n[BotRunner] Notification temps réel : Marché clôturé (${data.closeReason}) pour conditionId=${data.conditionId.slice(0, 16)}...`
                     );
-                    await autoRedeemUseCase.execute(data.conditionId);
+                    const eventIsDryRun =
+                        typeof data.position?.isDryRun === "boolean"
+                            ? data.position.isDryRun
+                            : typeof data.isDryRun === "boolean"
+                              ? data.isDryRun
+                              : undefined;
+                    await autoRedeemUseCase.execute(data.conditionId, {
+                        ...(data.position ? { knownPosition: data.position } : {}),
+                        ...(eventIsDryRun !== undefined ? { isDryRun: eventIsDryRun } : {}),
+                    });
                 } catch (err: unknown) {
                     botLogger.error(
                         "POSITION_CLOSED_REDEEM_ERROR",
@@ -879,7 +948,7 @@ export class BotRunner {
                 this.currentRiskConfig = updatedConfig;
                 this.wsClient?.setDryRun?.(true);
                 replicateUseCase.setExecutors(nextLiveExecutor, dryRunExecutor);
-                autoRedeemUseCase.updateRuntime(dryRunExecutor, true);
+                autoRedeemUseCase.updateRuntime(dryRunExecutor, true, dryRunExecutor);
                 apiClient.setCachedBotConfig?.(updatedConfig, true);
             } else {
                 const needLiveBuild =
@@ -901,7 +970,7 @@ export class BotRunner {
                 this.currentRiskConfig = updatedConfig;
                 this.wsClient?.setDryRun?.(false);
                 replicateUseCase.setExecutors(activeLive, dryRunExecutor);
-                autoRedeemUseCase.updateRuntime(activeLive, false);
+                autoRedeemUseCase.updateRuntime(activeLive, false, dryRunExecutor);
                 apiClient.setCachedBotConfig?.(updatedConfig, true);
             }
 
@@ -983,7 +1052,8 @@ export class BotRunner {
             replicateUseCase.setExecutors(activeLive, dryRunExec);
             autoRedeemUseCase.updateRuntime(
                 riskConfig.dryRun ? dryRunExec : activeLive,
-                riskConfig.dryRun
+                riskConfig.dryRun,
+                dryRunExec
             );
 
             if (hasTrackerConfigChanged(prevRuntime, nextRuntime) && this.onTradeCallback) {

@@ -15,9 +15,9 @@ export interface IApiClientPort {
     getActiveTargets(): Promise<TargetTrader[]>;
     getBotConfig(): Promise<RiskConfig>;
     getRuntimeConfig?(): Promise<BotRuntimeSecretsConfig>;
-    getOpenPosition(conditionId: string): Promise<OpenPosition | null>;
-    getAllOpenPositions(): Promise<OpenPosition[]>;
-    getMetrics?(): Promise<{
+    getOpenPosition(conditionId: string, isDryRun?: boolean): Promise<OpenPosition | null>;
+    getAllOpenPositions(isDryRun?: boolean): Promise<OpenPosition[]>;
+    getMetrics?(isDryRun?: boolean): Promise<{
         realizedPnlUsdc: number;
         dailyRealizedPnlUsdc?: number;
         peakRealizedPnlUsdc?: number;
@@ -32,12 +32,17 @@ export interface IApiClientPort {
     syncWhaleTradeResolutions?(
         payload: BatchWhaleTradeResolutionsInput
     ): Promise<{ updatedCount: number }>;
-    getUnredeemedWinningPositions?(): Promise<OpenPosition[]>;
+    getUnredeemedWinningPositions?(isDryRun?: boolean): Promise<OpenPosition[]>;
     recordPositionRedeemed?(
         conditionId: string,
-        txHash: string
+        txHash: string,
+        isDryRun?: boolean
     ): Promise<OpenPosition | null | undefined>;
-    closePosition?(conditionId: string, payload: ClosePositionInput): Promise<OpenPosition | null>;
+    closePosition?(
+        conditionId: string,
+        payload: ClosePositionInput,
+        isDryRun?: boolean
+    ): Promise<OpenPosition | null>;
     sendHeartbeat(version?: string, dryRun?: boolean, liveBalanceUsdc?: number): Promise<void>;
     sendShutdown(): Promise<void>;
     sendLogsBatch?(entries: CreateBotLogInput[]): Promise<void>;

@@ -144,7 +144,10 @@ export class ReplicateTradeUseCase {
                 return null;
             }
 
-            const position = await this.apiClient.getOpenPosition(trade.conditionId);
+            const position = await this.apiClient.getOpenPosition(
+                trade.conditionId,
+                isTargetDryRun
+            );
             const exitDecision = this.handleExit.decide(trade, position, config, target);
 
             if (!exitDecision.shouldExit) {
@@ -284,9 +287,9 @@ export class ReplicateTradeUseCase {
         }
 
         const [allPositions, rawWalletBalance, metrics] = await Promise.all([
-            this.apiClient.getAllOpenPositions(),
+            this.apiClient.getAllOpenPositions(isTargetDryRun),
             targetExecutor.getAvailableBalanceUsdc(),
-            this.apiClient.getMetrics?.() ?? Promise.resolve(null),
+            this.apiClient.getMetrics?.(isTargetDryRun) ?? Promise.resolve(null),
         ]);
 
         const minReserve = config.minCashReserveUsdc ?? 5.0;
@@ -531,7 +534,7 @@ export class ReplicateTradeUseCase {
         botRemainingCash: number;
         sanctuarizedProfit: number;
     }> {
-        const metrics = (await this.apiClient.getMetrics?.()) ?? null;
+        const metrics = (await this.apiClient.getMetrics?.(isTargetDryRun)) ?? null;
         return this.computeEffectiveBalanceFromMetrics(
             rawWalletBalance,
             config,

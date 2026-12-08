@@ -595,3 +595,148 @@ Deno.test("BotLogger - valide CreateBotLogsBatchInputSchema, supporte critical()
         await logger.stop();
     }
 });
+
+Deno.test("loadBotBootstrapConfig - normalise le slash final d'API_INTERNAL_URL lors de la dérivation WS", async () => {
+    await withEnvSnapshot(
+        {
+            API_INTERNAL_URL: "https://api.lotso.internal/",
+            API_WS_URL: undefined,
+            BOT_INTERNAL_API_KEY: "bootstrap-key-with-trailing-slash-test",
+        },
+        () => {
+            const cfgHttps = loadBotBootstrapConfig();
+            assertEquals(cfgHttps.apiInternalUrl, "https://api.lotso.internal");
+            assertEquals(cfgHttps.apiWsUrl, "wss://api.lotso.internal");
+        }
+    );
+
+    await withEnvSnapshot(
+        {
+            API_INTERNAL_URL: "http://api:3000/",
+            API_WS_URL: undefined,
+            BOT_INTERNAL_API_KEY: "bootstrap-key-with-trailing-slash-port-test",
+        },
+        () => {
+            const cfgHttpPort = loadBotBootstrapConfig();
+            assertEquals(cfgHttpPort.apiInternalUrl, "http://api:3000");
+            assertEquals(cfgHttpPort.apiWsUrl, "ws://api:3001");
+        }
+    );
+});
+
+Deno.test("ApiBackendClientAdapter - isole ?isDryRun=true|false et les caches par mode d'exécution", async () => {
+    const requestedUrls: string[] = [];
+    const origFetch = globalThis.fetch;
+
+    try {
+        globalThis.fetch = (async (input: string | URL | Request): Promise<Response> => {
+            const url =
+                typeof input === "string"
+                    ? input
+                    : input instanceof URL
+                      ? input.toString()
+                      : input.url;
+            requestedUrls.push(url);
+            const parsed = new URL(url);
+
+            if (parsed.pathname === "/api/positions") {
+                const isDryRun = parsed.searchParams.get("isDryRun") === "true";
+                return new Response(
+                    JSON.stringify({
+                        success: true,
+                        data: [
+                            {
+                                id: isDryRun ? "pos-sim" : "pos-live",
+                                conditionId: "0xabc",
+                                assetAddress: "123",
+                                marketSlug: "m",
+                                marketQuestion: "q",
+                                outcomeLabel: "Yes",
+                                status: "OPEN",
+                                totalShares: 10,
+                                avgEntryPrice: 0.5,
+                                totalInvestedUsdc: 5,
+                                currentMarketPrice: 0.5,
+                                currentMarketValueUsdc: 5,
+                                unrealizedPnlUsdc: 0,
+                                unrealizedPnlPercent: 0,
+                                targetAddress: "0x1111111111111111111111111111111111111111",
+                                isDryRun,
+                                openedAt: Date.now(),
+                                updatedAt: Date.now(),
+                            },
+                        ],
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } }
+                );
+            }
+
+            if (parsed.pathname === "/api/metrics") {
+                const isDryRun = parsed.searchParams.get("isDryRun") === "true";
+                return new Response(
+                    JSON.stringify({
+                        success: true,
+                        data: {
+                            initialCapitalUsdc: isDryRun ? 100 : 500,
+                            realizedPnlUsdc: 0,
+                        },
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } }
+                );
+            }
+
+            return new Response(JSON.stringify({ success: true, data: null }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            });
+        }) as typeof globalThis.fetch;
+
+        const client = new ApiBackendClientAdapter("http://api:3000", "key-isolation-test");
+
+        const [simPosList, livePosList] = await Promise.all([
+            client.getAllOpenPositions(true),
+            client.getAllOpenPositions(false),
+        ]);
+        assertEquals(simPosList[0]?.id, "pos-sim");
+        assertEquals(livePosList[0]?.id, "pos-live");
+
+        const [simMetrics, liveMetrics] = await Promise.all([
+            client.getMetrics(true),
+            client.getMetrics(false),
+        ]);
+        assertEquals(simMetrics?.initialCapitalUsdc, 100);
+        assertEquals(liveMetrics?.initialCapitalUsdc, 500);
+
+        await client.getOpenPosition("0xabc", true);
+        await client.getUnredeemedWinningPositions(true);
+        await client.recordPositionRedeemed("0xabc", "0xtx", true);
+        await client.closePosition(
+            "0xabc",
+            {
+                closeReason: "RESOLVED_WIN",
+                settledPayoutUsdc: 10,
+                payoutPricePerShare: 1,
+            },
+            true
+        );
+
+        assertEquals(requestedUrls.includes("http://api:3000/api/positions?isDryRun=true"), true);
+        assertEquals(requestedUrls.includes("http://api:3000/api/positions?isDryRun=false"), true);
+        assertEquals(requestedUrls.includes("http://api:3000/api/metrics?isDryRun=true"), true);
+        assertEquals(requestedUrls.includes("http://api:3000/api/metrics?isDryRun=false"), true);
+        assertEquals(
+            requestedUrls.includes("http://api:3000/api/positions/unredeemed?isDryRun=true"),
+            true
+        );
+        assertEquals(
+            requestedUrls.includes("http://api:3000/api/positions/0xabc/redeem?isDryRun=true"),
+            true
+        );
+        assertEquals(
+            requestedUrls.includes("http://api:3000/api/positions/0xabc/close?isDryRun=true"),
+            true
+        );
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});

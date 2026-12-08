@@ -10,9 +10,11 @@ import {
     type RiskConfig,
     type TargetTrader,
 } from "@lotso-trading/shared";
+import { AutoRedeemUseCase } from "../src/application/use-cases/auto-redeem.use-case.ts";
 import { EvaluateTradeUseCase } from "../src/application/use-cases/evaluate-trade.use-case.ts";
 import { HandleExitUseCase } from "../src/application/use-cases/handle-exit.use-case.ts";
 import { ReplicateTradeUseCase } from "../src/application/use-cases/replicate-trade.use-case.ts";
+import { SettlePositionsUseCase } from "../src/application/use-cases/settle-positions.use-case.ts";
 import type { IApiClientPort } from "../src/domain/ports/api-client.port.ts";
 import type { ExecutionOptions, IExecutorPort } from "../src/domain/ports/executor.port.ts";
 import type { INotifierPort } from "../src/domain/ports/notifier.port.ts";
@@ -985,4 +987,299 @@ Deno.test("ReplicateTradeUseCase - applique computeBotBudgetBreakdown(dryRun=tru
     assertEquals(executed?.isDryRun, true);
     // Budget effectif = min(150, 250) = 150 -> 10% = 15 USDC (et non 25 USDC)
     assertEquals(recordedOrderUsdc, 15);
+});
+
+Deno.test("ReplicateTradeUseCase - propage isTargetDryRun aux lectures positions et métriques", async () => {
+    const getOpenPositionArgs: Array<boolean | undefined> = [];
+    const getAllOpenPositionsArgs: Array<boolean | undefined> = [];
+    const getMetricsArgs: Array<boolean | undefined> = [];
+
+    const apiClient: IApiClientPort = {
+        getActiveTargets: () => Promise.resolve([]),
+        getBotConfig: () =>
+            Promise.resolve({
+                ...DEFAULT_RISK_CONFIG,
+                dryRun: false,
+                isBotRunning: true,
+                sizingMode: "PERCENT_BALANCE",
+                balancePercentPerTrade: 0.1,
+                maxCapPerTradeUsdc: 50,
+                minCashReserveUsdc: 5,
+                simulatedBalanceUsdc: 200,
+                maxAllocatedCapitalUsdc: 500,
+                buyCooldownSeconds: 0,
+            }),
+        getOpenPosition: (_conditionId, isDryRun) => {
+            getOpenPositionArgs.push(isDryRun);
+            return Promise.resolve(makePosition({ isDryRun: Boolean(isDryRun) }));
+        },
+        getAllOpenPositions: (isDryRun) => {
+            getAllOpenPositionsArgs.push(isDryRun);
+            return Promise.resolve([]);
+        },
+        getMetrics: (isDryRun) => {
+            getMetricsArgs.push(isDryRun);
+            return Promise.resolve({
+                initialCapitalUsdc: 200,
+                realizedPnlUsdc: 0,
+                peakRealizedPnlUsdc: 0,
+            });
+        },
+        recordTrade: (t) => Promise.resolve(t),
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+
+    const makeExec = (isDryRun: boolean): IExecutorPort => ({
+        getAvailableBalanceUsdc: () => Promise.resolve(300),
+        getCurrentBestPrice: () => Promise.resolve(0.4),
+        executeBuy: (trade, sizeUsdc) =>
+            Promise.resolve({
+                id: `${isDryRun ? "sim" : "live"}_${trade.id}`,
+                detectedTradeId: trade.id,
+                targetAddress: trade.targetAddress,
+                conditionId: trade.conditionId,
+                assetAddress: trade.assetAddress,
+                side: "BUY",
+                targetPrice: trade.price,
+                executedPrice: 0.4,
+                slippagePercent: 0,
+                shares: sizeUsdc / 0.4,
+                costUsdc: sizeUsdc,
+                status: "FILLED",
+                isDryRun,
+                executedAt: Date.now(),
+            }),
+        executeSell: (pos, sharesToSell, marketPrice, targetAddress) =>
+            Promise.resolve({
+                id: `${isDryRun ? "sim" : "live"}_sell_${pos.conditionId}`,
+                detectedTradeId: "sell-prop",
+                targetAddress,
+                conditionId: pos.conditionId,
+                assetAddress: pos.assetAddress,
+                side: "SELL",
+                targetPrice: marketPrice,
+                executedPrice: marketPrice,
+                slippagePercent: 0,
+                shares: sharesToSell,
+                costUsdc: sharesToSell * marketPrice,
+                status: "FILLED",
+                isDryRun,
+                executedAt: Date.now(),
+            }),
+    });
+
+    const notifier: INotifierPort = {
+        sendBuyAlert: () => Promise.resolve(),
+        sendSellAlert: () => Promise.resolve(),
+        sendRejectionAlert: () => Promise.resolve(),
+        sendErrorAlert: () => Promise.resolve(),
+    };
+
+    const useCase = new ReplicateTradeUseCase(apiClient, makeExec(false), notifier, makeExec(true));
+
+    await useCase.execute(
+        makeTrade({ id: "prop-simu-buy", side: "BUY" }),
+        makeTarget({ simulationMode: true })
+    );
+    await useCase.execute(
+        makeTrade({ id: "prop-simu-sell", side: "SELL" }),
+        makeTarget({ simulationMode: true })
+    );
+    assertEquals(
+        getOpenPositionArgs.every((v) => v === true) && getOpenPositionArgs.length > 0,
+        true
+    );
+    assertEquals(
+        getAllOpenPositionsArgs.every((v) => v === true) && getAllOpenPositionsArgs.length > 0,
+        true
+    );
+    assertEquals(getMetricsArgs.every((v) => v === true) && getMetricsArgs.length > 0, true);
+
+    getOpenPositionArgs.length = 0;
+    getAllOpenPositionsArgs.length = 0;
+    getMetricsArgs.length = 0;
+
+    await useCase.execute(
+        makeTrade({ id: "prop-live-buy", side: "BUY" }),
+        makeTarget({ simulationMode: false })
+    );
+    await useCase.execute(
+        makeTrade({ id: "prop-live-sell", side: "SELL" }),
+        makeTarget({ simulationMode: false })
+    );
+    assertEquals(
+        getOpenPositionArgs.every((v) => v === false) && getOpenPositionArgs.length > 0,
+        true
+    );
+    assertEquals(
+        getAllOpenPositionsArgs.every((v) => v === false) && getAllOpenPositionsArgs.length > 0,
+        true
+    );
+    assertEquals(getMetricsArgs.every((v) => v === false) && getMetricsArgs.length > 0, true);
+});
+
+Deno.test("SettlePositionsUseCase - règle les positions simulées parallèles en LIVE avec isDryRun exact", async () => {
+    const LIVE_COND = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    const SIMU_COND = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    const closeCalls: Array<{ conditionId: string; isDryRun: boolean | undefined }> = [];
+    const fetchedModes: Array<boolean | undefined> = [];
+
+    const livePos = makePosition({ id: "pos-live-1", conditionId: LIVE_COND, isDryRun: false });
+    const simuPos = makePosition({ id: "pos-simu-1", conditionId: SIMU_COND, isDryRun: true });
+
+    const apiClient: IApiClientPort = {
+        getActiveTargets: () => Promise.resolve([makeTarget({ simulationMode: true })]),
+        getBotConfig: () => Promise.reject(new Error("getBotConfig non requis")),
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: (isDryRun) => {
+            fetchedModes.push(isDryRun);
+            if (isDryRun === true) {
+                return Promise.resolve([simuPos]);
+            }
+            return Promise.resolve([livePos]);
+        },
+        recordTrade: (t) => Promise.resolve(t),
+        closePosition: (conditionId, _payload, isDryRun) => {
+            closeCalls.push({ conditionId, isDryRun });
+            return Promise.resolve({
+                ...(isDryRun ? simuPos : livePos),
+                status: "CLOSED",
+            });
+        },
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (() =>
+        Promise.resolve(
+            new Response(
+                JSON.stringify({
+                    closed: true,
+                    tokens: [{ token_id: ASSET_ID, outcome: "Yes", winner: true }],
+                }),
+                { status: 200, headers: { "content-type": "application/json" } }
+            )
+        )) as typeof globalThis.fetch;
+
+    try {
+        const settle = new SettlePositionsUseCase(
+            apiClient,
+            "https://mock-clob.local",
+            "https://mock-gamma.local",
+            2,
+            () => true
+        );
+        const result = await settle.execute();
+        assertEquals(result.settledCount, 2);
+        assertEquals(fetchedModes, [undefined, true]);
+        assertEquals(
+            closeCalls.some((c) => c.conditionId === LIVE_COND && c.isDryRun === false),
+            true
+        );
+        assertEquals(
+            closeCalls.some((c) => c.conditionId === SIMU_COND && c.isDryRun === true),
+            true
+        );
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+Deno.test("AutoRedeemUseCase - isole strictement l'auto-redeem simulé en mode global LIVE", async () => {
+    const LIVE_COND = "0x3333333333333333333333333333333333333333333333333333333333333333";
+    const SIMU_COND = "0x4444444444444444444444444444444444444444444444444444444444444444";
+
+    const liveRedeems: string[] = [];
+    const dryRedeems: string[] = [];
+    const recordedRedeems: Array<{ conditionId: string; txHash: string; isDryRun?: boolean }> = [];
+    const openPosQueries: Array<{ conditionId: string; isDryRun?: boolean }> = [];
+
+    const livePos = makePosition({ id: "pos-live-win", conditionId: LIVE_COND, isDryRun: false });
+    const simuPos = makePosition({ id: "pos-simu-win", conditionId: SIMU_COND, isDryRun: true });
+
+    const apiClient: IApiClientPort = {
+        getActiveTargets: () => Promise.resolve([]),
+        getBotConfig: () => Promise.resolve({ ...DEFAULT_RISK_CONFIG, dryRun: false }),
+        getOpenPosition: (conditionId, isDryRun) => {
+            openPosQueries.push({ conditionId, isDryRun });
+            return Promise.resolve(isDryRun ? simuPos : livePos);
+        },
+        getAllOpenPositions: () => Promise.resolve([]),
+        getUnredeemedWinningPositions: (isDryRun) =>
+            Promise.resolve(isDryRun === true ? [simuPos] : [livePos]),
+        recordPositionRedeemed: (conditionId, txHash, isDryRun) => {
+            recordedRedeems.push({ conditionId, txHash, isDryRun });
+            return Promise.resolve(isDryRun ? null : livePos);
+        },
+        recordTrade: (t) => Promise.resolve(t),
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+
+    const makeExec = (sink: string[], prefix: string): IExecutorPort => ({
+        getAvailableBalanceUsdc: () => Promise.resolve(100),
+        getCurrentBestPrice: () => Promise.resolve(0.5),
+        executeBuy: () => Promise.reject(new Error("non attendu")),
+        executeSell: () => Promise.reject(new Error("non attendu")),
+        redeemWinningPosition: (conditionId) => {
+            sink.push(conditionId);
+            return Promise.resolve(`${prefix}_${conditionId.slice(0, 8)}`);
+        },
+    });
+
+    const alerts: Array<{ isDryRun?: boolean; conditionId: string }> = [];
+    const notifier: INotifierPort = {
+        sendBuyAlert: () => Promise.resolve(),
+        sendSellAlert: () => Promise.resolve(),
+        sendRejectionAlert: () => Promise.resolve(),
+        sendRedeemAlert: (pos, _tx, isDryRun) => {
+            alerts.push({ conditionId: pos.conditionId, isDryRun });
+            return Promise.resolve();
+        },
+        sendErrorAlert: () => Promise.resolve(),
+    };
+
+    // 1. Sans dryRunExecutor explicite en mode LIVE, un événement isDryRun=true ne doit JAMAIS appeler liveExecutor
+    const redeemNoDry = new AutoRedeemUseCase(
+        apiClient,
+        makeExec(liveRedeems, "live"),
+        notifier,
+        false
+    );
+    const blockedTx = await redeemNoDry.execute(SIMU_COND, { isDryRun: true });
+    assertEquals(blockedTx, null);
+    assertEquals(liveRedeems.length, 0);
+
+    // 2. Avec dryRunExecutor dédié, execute(isDryRun=true) et redeemAllPending() séparent strictement LIVE vs SIMU
+    const redeemDual = new AutoRedeemUseCase(
+        apiClient,
+        makeExec(liveRedeems, "live"),
+        notifier,
+        false,
+        undefined,
+        makeExec(dryRedeems, "sim")
+    );
+    const simTx = await redeemDual.execute(SIMU_COND, { isDryRun: true });
+    assertEquals(simTx, `sim_${SIMU_COND.slice(0, 8)}`);
+    assertEquals(liveRedeems, []);
+    assertEquals(dryRedeems, [SIMU_COND]);
+    assertEquals(recordedRedeems[0], {
+        conditionId: SIMU_COND,
+        txHash: `sim_${SIMU_COND.slice(0, 8)}`,
+        isDryRun: true,
+    });
+    assertEquals(openPosQueries[0], { conditionId: SIMU_COND, isDryRun: true });
+    assertEquals(alerts[0], { conditionId: SIMU_COND, isDryRun: true });
+
+    // Cooldown SIMU isolé: une même conditionId en LIVE reste éligible et redeemAllPending traite LIVE
+    const pendingCount = await redeemDual.redeemAllPending();
+    assertEquals(pendingCount, 1);
+    assertEquals(liveRedeems, [LIVE_COND]);
+    assertEquals(recordedRedeems[1], {
+        conditionId: LIVE_COND,
+        txHash: `live_${LIVE_COND.slice(0, 8)}`,
+        isDryRun: false,
+    });
 });
