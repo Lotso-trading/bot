@@ -11,6 +11,21 @@ import type { DiscordWebhookConfig, INotifierPort } from "../../domain/ports/not
 
 export type { DiscordWebhookConfig };
 
+const DISCORD_WEBHOOK_URL_REGEX = /https:\/\/discord(?:app)?\.com\/api\/webhooks\/[^\s"'`)]+/gi;
+
+function sanitizeWebhookError(err: unknown, targetUrl: string): string {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    let sanitized = rawMsg.replace(
+        DISCORD_WEBHOOK_URL_REGEX,
+        "https://discord.com/api/webhooks/[REDACTED]"
+    );
+    const trimmedUrl = targetUrl.trim();
+    if (trimmedUrl.length > 0 && sanitized.includes(trimmedUrl)) {
+        sanitized = sanitized.split(trimmedUrl).join("[REDACTED_WEBHOOK_URL]");
+    }
+    return sanitized;
+}
+
 function cleanWebhookUrl(value?: string): string | undefined {
     const trimmed = value?.trim();
     return trimmed && trimmed.length > 0 ? trimmed : undefined;
@@ -352,7 +367,10 @@ export class DiscordWebhookAdapter implements INotifierPort {
                 signal: AbortSignal.timeout(4000),
             });
         } catch (err: unknown) {
-            console.warn("[DiscordWebhook] Échec d'envoi du webhook Discord:", err);
+            console.warn(
+                "[DiscordWebhook] Échec d'envoi du webhook Discord:",
+                sanitizeWebhookError(err, url)
+            );
         }
     }
 }

@@ -47,7 +47,7 @@ export class ApiWebSocketClientAdapter {
     constructor(
         private readonly wsUrl: string,
         private readonly botVersion?: string,
-        private readonly dryRun?: boolean,
+        private dryRun?: boolean,
         botApiKey?: string,
         socketFactory?: WsClientFactory
     ) {
@@ -55,6 +55,10 @@ export class ApiWebSocketClientAdapter {
         this.createSocket =
             socketFactory ??
             ((url, options) => new WsClient(url, options) as unknown as WsClientLike);
+    }
+
+    setDryRun(dryRun: boolean): void {
+        this.dryRun = dryRun;
     }
 
     connect(): void {

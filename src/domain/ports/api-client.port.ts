@@ -41,4 +41,7 @@ export interface IApiClientPort {
     sendHeartbeat(version?: string, dryRun?: boolean, liveBalanceUsdc?: number): Promise<void>;
     sendShutdown(): Promise<void>;
     sendLogsBatch?(entries: CreateBotLogInput[]): Promise<void>;
+    setWsConnected?(connected: boolean): void;
+    setCachedBotConfig?(config: RiskConfig, wsLive?: boolean): void;
+    invalidateBotConfigCache?(): void;
 }

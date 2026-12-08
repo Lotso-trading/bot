@@ -24,7 +24,7 @@ const LEVEL_WEIGHT: Record<SystemLogLevel, number> = {
 };
 
 const SENSITIVE_KEY_REGEX =
-    /(password|passphrase|secret|private[_-]?key|api[_-]?key|token|webhook|authorization|cookie|totp|signature|credentials?)/i;
+    /(?:password|passphrase|secret|private[_-]?key|api[_-]?key|webhook|authorization|cookie|totp|credentials?|^(?:(?:access|auth|refresh|session|bearer|id|csrf|xsrf|api|bot|jwt|oauth)[_-]?)?tokens?$|[_-]tokens?$|signature(?![_-]?type\b))/i;
 const SAFE_HEX64_KEYS = new Set(["conditionId", "txHash", "transactionHash", "blockHash"]);
 const ETHEREUM_ADDRESS_REGEX = /^0x[a-fA-F0-9]{40}$/;
 const HEX64_PRIVATE_KEY_REGEX = /\b0x[a-fA-F0-9]{64}\b/g;

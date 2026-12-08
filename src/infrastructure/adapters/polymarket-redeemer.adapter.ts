@@ -1,5 +1,6 @@
 import {
     createPolymarketSecureClient,
+    type PolymarketClientOverrides,
     type SecureClientLike,
 } from "./polymarket-client.factory.ts";
 
@@ -20,10 +21,11 @@ export class PolymarketRedeemerAdapter implements IRedeemerPort {
         private readonly privateKeyValue: string,
         private readonly funderAddress?: string,
         private readonly signatureType = 1,
-        private readonly rpcUrl = "https://polygon-rpc.com",
-        _relayerUrl = "https://relayer-v2.polymarket.com",
+        private readonly rpcUrl = "https://polygon-bor-rpc.publicnode.com",
+        private readonly relayerUrl = "https://relayer-v2.polymarket.com",
         isDryRun = false,
-        private readonly clientProvider?: () => Promise<SecureClientLike>
+        private readonly clientProvider?: () => Promise<SecureClientLike>,
+        private readonly clientOverrides?: PolymarketClientOverrides
     ) {
         this.isDryRun = isDryRun;
     }
@@ -38,6 +40,8 @@ export class PolymarketRedeemerAdapter implements IRedeemerPort {
                 funderAddress: this.funderAddress,
                 signatureType: this.signatureType,
                 rpcUrl: this.rpcUrl,
+                relayerUrl: this.relayerUrl,
+                ...this.clientOverrides,
             });
             const pending = loader.catch((err: unknown) => {
                 this.clientPromise = null;
@@ -77,7 +81,7 @@ export class PolymarketRedeemerAdapter implements IRedeemerPort {
             const msg = err instanceof Error ? err.message : String(err);
             if (msg.includes("Relayer API Key") || msg.includes("Builder API Key")) {
                 console.warn(
-                    "[AutoRedeem] Clé Relayer/Builder Polymarket absente : le trading CLOB reste 100% actif, mais l'activation automatique Auto-Redeem requiert POLYMARKET_BUILDER_API_KEY/SECRET/PASSPHRASE ou POLYMARKET_RELAYER_API_KEY."
+                    "[AutoRedeem] Clé Relayer/Builder Polymarket absente : le trading CLOB reste 100% actif, mais l'activation automatique Auto-Redeem requiert une clé Builder ou Relayer dans les paramètres système."
                 );
                 return { alreadyApproved: false, updated: false };
             }

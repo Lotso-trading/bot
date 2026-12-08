@@ -43,44 +43,39 @@ export interface SecureClientLike {
     }>;
 }
 
-export interface CreatePolymarketClientParams {
-    privateKeyValue: string;
-    funderAddress?: string;
-    signatureType?: number;
-    rpcUrl?: string;
+export interface PolymarketClientOverrides {
     relayerApiKey?: string;
     relayerApiKeyAddress?: string;
     builderApiKey?: string;
     builderSecret?: string;
     builderPassphrase?: string;
+    clobApiUrl?: string;
+    relayerUrl?: string;
+    dataApiUrl?: string;
+    ctfExchangeAddress?: string;
+    negRiskExchangeAddress?: string;
+}
+
+export interface CreatePolymarketClientParams extends PolymarketClientOverrides {
+    privateKeyValue: string;
+    funderAddress?: string;
+    signatureType?: number;
+    rpcUrl?: string;
 }
 
 export function resolveRelayerAuth(
     params: CreatePolymarketClientParams,
     signerAddress: string
 ): ApiKeyAuthorization | undefined {
-    const relKey =
-        params.relayerApiKey?.trim() || Deno.env.get("POLYMARKET_RELAYER_API_KEY")?.trim();
+    const relKey = params.relayerApiKey?.trim();
     if (relKey) {
-        const relAddress =
-            params.relayerApiKeyAddress?.trim() ||
-            Deno.env.get("POLYMARKET_RELAYER_API_KEY_ADDRESS")?.trim() ||
-            signerAddress;
+        const relAddress = params.relayerApiKeyAddress?.trim() || signerAddress;
         return relayerApiKey({ key: relKey, address: relAddress });
     }
 
-    const bKey =
-        params.builderApiKey?.trim() ||
-        Deno.env.get("POLYMARKET_BUILDER_API_KEY")?.trim() ||
-        Deno.env.get("POLY_BUILDER_API_KEY")?.trim();
-    const bSecret =
-        params.builderSecret?.trim() ||
-        Deno.env.get("POLYMARKET_BUILDER_SECRET")?.trim() ||
-        Deno.env.get("POLY_BUILDER_SECRET")?.trim();
-    const bPassphrase =
-        params.builderPassphrase?.trim() ||
-        Deno.env.get("POLYMARKET_BUILDER_PASSPHRASE")?.trim() ||
-        Deno.env.get("POLY_BUILDER_PASSPHRASE")?.trim();
+    const bKey = params.builderApiKey?.trim();
+    const bSecret = params.builderSecret?.trim();
+    const bPassphrase = params.builderPassphrase?.trim();
 
     if (bKey && bSecret && bPassphrase) {
         return builderApiKey({ key: bKey, secret: bSecret, passphrase: bPassphrase });
@@ -94,9 +89,7 @@ export async function createPolymarketSecureClient(
 ): Promise<SecureClient> {
     const rawKey = params.privateKeyValue?.trim() ?? "";
     if (!rawKey || rawKey.startsWith("your_")) {
-        throw new Error(
-            "Clé privée Polymarket invalide ou non configurée dans .env (POLYMARKET_PRIVATE_KEY)"
-        );
+        throw new Error("Clé privée Polymarket invalide ou non configurée (polymarketPrivateKey)");
     }
 
     const DEFAULT_RELIABLE_POLYGON_RPC = "https://polygon-bor-rpc.publicnode.com";
@@ -126,17 +119,41 @@ export async function createPolymarketSecureClient(
         const matchesSigner = validFunder.toLowerCase() === signerAddress.toLowerCase();
         if (matchesSigner && signatureType !== 0) {
             console.warn(
-                `[PolymarketSDK] ATTENTION: POLYMARKET_FUNDER_ADDRESS (${validFunder}) est identique à l'EOA Signer avec signatureType=${signatureType}. Utilisation du Deposit Wallet déterministe à la place.`
+                `[PolymarketSDK] ATTENTION: polymarketFunderAddress (${validFunder}) est identique à l'EOA Signer avec signatureType=${signatureType}. Utilisation du Deposit Wallet déterministe à la place.`
             );
         } else {
             walletOption = { wallet: validFunder };
         }
     }
 
+    const clobRest = params.clobApiUrl?.trim();
+    const relayerRest = params.relayerUrl?.trim();
+    const dataRest = params.dataApiUrl?.trim();
+    const standardExchange = params.ctfExchangeAddress?.trim();
+    const negRiskExchange = params.negRiskExchangeAddress?.trim();
+    type ForkContracts = NonNullable<Parameters<typeof forkEnvironmentConfig>[0]["contracts"]>;
+    type BrandedEvmAddress = NonNullable<ForkContracts["standardExchange"]>;
+    const validExchangeAddr = (addr?: string): BrandedEvmAddress | undefined =>
+        addr && /^0x[a-fA-F0-9]{40}$/.test(addr) ? (addr as BrandedEvmAddress) : undefined;
+
+    const ctfAddr = validExchangeAddr(standardExchange);
+    const negRiskAddr = validExchangeAddr(negRiskExchange);
+
     const environment = forkEnvironmentConfig(
         {
             name: "polygon-production",
             rpc: effectiveRpcUrl,
+            ...(clobRest ? { clob: { rest: clobRest } } : {}),
+            ...(relayerRest ? { relayer: { rest: relayerRest } } : {}),
+            ...(dataRest ? { data: { rest: dataRest } } : {}),
+            ...(ctfAddr || negRiskAddr
+                ? {
+                      contracts: {
+                          ...(ctfAddr ? { standardExchange: ctfAddr } : {}),
+                          ...(negRiskAddr ? { negRiskExchange: negRiskAddr } : {}),
+                      },
+                  }
+                : {}),
         },
         production
     );

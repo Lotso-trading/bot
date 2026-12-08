@@ -1,4 +1,5 @@
 import type { OpenPosition } from "@lotso-trading/shared";
+import type { BotLogger } from "../../common/bot-logger.ts";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
 import type { IExecutorPort } from "../../domain/ports/executor.port.ts";
 import type { INotifierPort } from "../../domain/ports/notifier.port.ts";
@@ -10,10 +11,16 @@ export class AutoRedeemUseCase {
 
     constructor(
         private readonly apiClient: IApiClientPort,
-        private readonly executor: IExecutorPort,
+        private executor: IExecutorPort,
         private readonly notifier?: INotifierPort,
-        private readonly isDryRun = false
+        private isDryRun = false,
+        private readonly logger?: Pick<BotLogger, "error" | "warn" | "info">
     ) {}
+
+    updateRuntime(executor: IExecutorPort, isDryRun: boolean): void {
+        this.executor = executor;
+        this.isDryRun = isDryRun;
+    }
 
     private pruneRecentlyRedeemed(now: number): void {
         for (const [key, ts] of this.recentlyRedeemed.entries()) {
@@ -79,6 +86,12 @@ export class AutoRedeemUseCase {
             console.error(
                 `[AutoRedeem] ❌ Échec du rachat pour conditionId=${conditionId}:`,
                 err instanceof Error ? err.message : err
+            );
+            this.logger?.error(
+                "AUTO_REDEEM_ERROR",
+                `Échec du rachat automatique pour conditionId=${conditionId}`,
+                err,
+                { source: "TRADING", conditionId }
             );
             return null;
         } finally {

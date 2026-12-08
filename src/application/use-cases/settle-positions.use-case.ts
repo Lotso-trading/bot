@@ -54,10 +54,17 @@ export class SettlePositionsUseCase {
 
     constructor(
         private readonly apiClient: IApiClientPort,
-        private readonly clobApiUrl = "https://clob.polymarket.com",
+        private clobApiUrl = "https://clob.polymarket.com",
         private readonly gammaApiUrl = "https://gamma-api.polymarket.com",
         private readonly concurrency = 5
     ) {}
+
+    setClobApiUrl(clobApiUrl: string): void {
+        const trimmed = clobApiUrl.trim();
+        if (trimmed) {
+            this.clobApiUrl = trimmed;
+        }
+    }
 
     async execute(): Promise<SettlePositionsResult> {
         if (this.inFlightPromise) {
