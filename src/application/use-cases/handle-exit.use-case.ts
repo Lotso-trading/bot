@@ -1,8 +1,11 @@
-import type {
-    DetectedTrade,
-    OpenPosition,
-    RiskConfig,
-    SellExitStrategy,
+import {
+    DEFAULT_RISK_CONFIG,
+    type DetectedTrade,
+    type OpenPosition,
+    type RiskConfig,
+    resolveEffectiveTargetRules,
+    type SellExitStrategy,
+    type TargetTrader,
 } from "@lotso-trading/shared";
 
 export type ExitDecision =
@@ -21,7 +24,8 @@ export class HandleExitUseCase {
     decide(
         whaleTrade: DetectedTrade,
         position: OpenPosition | null,
-        config?: Pick<RiskConfig, "sellExitStrategy" | "sellExitPercent">
+        config?: Partial<RiskConfig> | Pick<RiskConfig, "sellExitStrategy" | "sellExitPercent">,
+        target?: Partial<TargetTrader> | null
     ): ExitDecision {
         if (!position || position.totalShares <= 0) {
             return {
@@ -30,7 +34,12 @@ export class HandleExitUseCase {
             };
         }
 
-        const strategy: SellExitStrategy = config?.sellExitStrategy ?? "FULL_EXIT";
+        const effectiveConfig: RiskConfig = {
+            ...DEFAULT_RISK_CONFIG,
+            ...(config ?? {}),
+        };
+        const rules = resolveEffectiveTargetRules(effectiveConfig, target);
+        const strategy: SellExitStrategy = rules.sellExitStrategy;
 
         if (strategy === "FULL_EXIT") {
             return {
@@ -42,7 +51,7 @@ export class HandleExitUseCase {
         }
 
         if (strategy === "FIXED_PERCENT") {
-            const percent = Math.min(100, Math.max(1, Number(config?.sellExitPercent ?? 100)));
+            const percent = Math.min(100, Math.max(1, Number(rules.sellExitPercent ?? 100)));
             if (percent >= 100) {
                 return {
                     shouldExit: true,

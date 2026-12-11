@@ -7,38 +7,76 @@ import {
     type TargetTrader,
 } from "@lotso-trading/shared";
 import { formatDiscordChoice, type MarketOptionFields } from "../../common/market-options.ts";
-import type { INotifierPort } from "../../domain/ports/notifier.port.ts";
+import type { DiscordWebhookConfig, INotifierPort } from "../../domain/ports/notifier.port.ts";
 
-export interface DiscordWebhookConfig {
-    buyWebhookUrl?: string;
-    sellWebhookUrl?: string;
-    closedPositionsWebhookUrl?: string;
-    autoRedeemWebhookUrl?: string;
-    webhookUrl?: string;
+export type { DiscordWebhookConfig };
+
+const DISCORD_WEBHOOK_URL_REGEX = /https:\/\/discord(?:app)?\.com\/api\/webhooks\/[^\s"'`)]+/gi;
+
+function sanitizeWebhookError(err: unknown, targetUrl: string): string {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    let sanitized = rawMsg.replace(
+        DISCORD_WEBHOOK_URL_REGEX,
+        "https://discord.com/api/webhooks/[REDACTED]"
+    );
+    const trimmedUrl = targetUrl.trim();
+    if (trimmedUrl.length > 0 && sanitized.includes(trimmedUrl)) {
+        sanitized = sanitized.split(trimmedUrl).join("[REDACTED_WEBHOOK_URL]");
+    }
+    return sanitized;
+}
+
+function cleanWebhookUrl(value?: string): string | undefined {
+    const trimmed = value?.trim();
+    return trimmed && trimmed.length > 0 ? trimmed : undefined;
 }
 
 export class DiscordWebhookAdapter implements INotifierPort {
-    private readonly buyWebhookUrl?: string;
-    private readonly sellWebhookUrl?: string;
-    private readonly autoRedeemWebhookUrl?: string;
+    private buyWebhookUrl?: string;
+    private sellWebhookUrl?: string;
+    private autoRedeemWebhookUrl?: string;
     private readonly fetcher: typeof fetch;
 
     constructor(options?: DiscordWebhookConfig | string, fetcher: typeof fetch = fetch) {
         this.fetcher = fetcher;
+        this.updateConfig(options);
+    }
+
+    updateConfig(options?: DiscordWebhookConfig | string): void {
         if (typeof options === "string") {
-            this.buyWebhookUrl = options;
-            this.sellWebhookUrl = options;
-            this.autoRedeemWebhookUrl = options;
-        } else if (options) {
-            this.buyWebhookUrl = options.buyWebhookUrl || options.webhookUrl;
-            this.sellWebhookUrl =
-                options.closedPositionsWebhookUrl || options.sellWebhookUrl || options.webhookUrl;
-            this.autoRedeemWebhookUrl =
-                options.autoRedeemWebhookUrl ||
-                options.closedPositionsWebhookUrl ||
-                options.sellWebhookUrl ||
-                options.webhookUrl;
+            const singleUrl = cleanWebhookUrl(options);
+            this.buyWebhookUrl = singleUrl;
+            this.sellWebhookUrl = singleUrl;
+            this.autoRedeemWebhookUrl = singleUrl;
+            return;
         }
+
+        if (!options) {
+            this.buyWebhookUrl = undefined;
+            this.sellWebhookUrl = undefined;
+            this.autoRedeemWebhookUrl = undefined;
+            return;
+        }
+
+        const fallback = cleanWebhookUrl(options.webhookUrl);
+        const buy = cleanWebhookUrl(options.buyWebhookUrl);
+        const sell = cleanWebhookUrl(options.sellWebhookUrl);
+        const closed = cleanWebhookUrl(options.closedPositionsWebhookUrl);
+        const autoRedeem = cleanWebhookUrl(options.autoRedeemWebhookUrl);
+
+        this.buyWebhookUrl = buy || fallback;
+        this.sellWebhookUrl = closed || sell || fallback;
+        this.autoRedeemWebhookUrl = autoRedeem || closed || sell || fallback;
+    }
+
+    private resolveCustomWebhookUrl(
+        target: TargetTrader,
+        webhookUrlOverride?: string
+    ): string | undefined {
+        return (
+            cleanWebhookUrl(webhookUrlOverride) ??
+            cleanWebhookUrl(target.notifications?.discordWebhookUrl ?? undefined)
+        );
     }
 
     private getMarketUrl(marketSlug?: string): string {
@@ -46,8 +84,20 @@ export class DiscordWebhookAdapter implements INotifierPort {
         return `https://polymarket.com/event/${marketSlug}`;
     }
 
-    async sendBuyAlert(trade: ExecutedTrade, target: TargetTrader): Promise<void> {
-        if (!this.buyWebhookUrl) return;
+    async sendBuyAlert(
+        trade: ExecutedTrade,
+        target: TargetTrader,
+        webhookUrlOverride?: string
+    ): Promise<void> {
+        if (
+            target.notifications?.discordEnabled === false ||
+            target.notifications?.notifyOnBuy === false
+        ) {
+            return;
+        }
+        const targetUrl =
+            this.resolveCustomWebhookUrl(target, webhookUrlOverride) || this.buyWebhookUrl;
+        if (!targetUrl) return;
 
         const dryRunBadge = trade.isDryRun ? " [SIMULATION]" : " [RÉEL]";
         const marketUrl = this.getMarketUrl(trade.marketSlug);
@@ -111,15 +161,24 @@ export class DiscordWebhookAdapter implements INotifierPort {
             ],
         };
 
-        await this.dispatch(this.buyWebhookUrl, payload);
+        await this.dispatch(targetUrl, payload);
     }
 
     async sendSellAlert(
         trade: ExecutedTrade,
         target: TargetTrader,
-        position?: OpenPosition
+        position?: OpenPosition,
+        webhookUrlOverride?: string
     ): Promise<void> {
-        if (!this.sellWebhookUrl) return;
+        if (
+            target.notifications?.discordEnabled === false ||
+            target.notifications?.notifyOnSell === false
+        ) {
+            return;
+        }
+        const targetUrl =
+            this.resolveCustomWebhookUrl(target, webhookUrlOverride) || this.sellWebhookUrl;
+        if (!targetUrl) return;
 
         const dryRunBadge = trade.isDryRun ? " [SIMULATION]" : " [RÉEL]";
         const marketSlug = trade.marketSlug || position?.marketSlug;
@@ -199,7 +258,7 @@ export class DiscordWebhookAdapter implements INotifierPort {
             ],
         };
 
-        await this.dispatch(this.sellWebhookUrl, payload);
+        await this.dispatch(targetUrl, payload);
     }
 
     async sendRedeemAlert(position: OpenPosition, txHash: string, isDryRun = false): Promise<void> {
@@ -211,12 +270,72 @@ export class DiscordWebhookAdapter implements INotifierPort {
     }
 
     async sendRejectionAlert(
-        _trade: DetectedTrade,
-        _target: TargetTrader,
-        _reason: string
+        trade: DetectedTrade,
+        target: TargetTrader,
+        reason: string,
+        webhookUrlOverride?: string
     ): Promise<void> {
-        // "pour les rejects pas de webhook" : Strictement aucun webhook émis
-        return Promise.resolve();
+        if (
+            target.notifications?.discordEnabled === false ||
+            target.notifications?.notifyOnReject !== true
+        ) {
+            return;
+        }
+
+        const targetUrl =
+            this.resolveCustomWebhookUrl(target, webhookUrlOverride) ||
+            this.buyWebhookUrl ||
+            this.sellWebhookUrl;
+        if (!targetUrl) return;
+
+        const marketUrl = this.getMarketUrl(trade.marketSlug);
+        const question = trade.marketQuestion || "Marché Polymarket";
+        const outcome = formatDiscordChoice(
+            trade as { outcomeLabel?: string } & Partial<MarketOptionFields>
+        );
+        const safeReason = (reason.trim() || "Rejet").slice(0, 1024);
+
+        const payload: DiscordWebhookPayload = {
+            username: "Lotso",
+            embeds: [
+                {
+                    title: `🟠 Trade Rejeté (${trade.side})`,
+                    url: marketUrl,
+                    description: `Signal rejeté pour la baleine **${target.alias}**`,
+                    color: 0xff9800,
+                    fields: [
+                        {
+                            name: "Cible Copiée",
+                            value: `**${target.alias}** (\`${target.address.slice(0, 6)}...${target.address.slice(-4)}\`)`,
+                            inline: true,
+                        },
+                        { name: "Side", value: `**${trade.side}**`, inline: true },
+                        { name: "Choix", value: `**${outcome}**`, inline: true },
+                        {
+                            name: "Marché",
+                            value: `[${question}](${marketUrl})`,
+                            inline: false,
+                        },
+                        {
+                            name: "Cote Baleine",
+                            value: `${trade.price.toFixed(3)} USDC`,
+                            inline: true,
+                        },
+                        {
+                            name: "Motif du Rejet",
+                            value: safeReason,
+                            inline: false,
+                        },
+                    ],
+                    timestamp: new Date(trade.detectedAt || Date.now()).toISOString(),
+                    footer: {
+                        text: "Copy-Trading Engine • Rejet",
+                    },
+                },
+            ],
+        };
+
+        await this.dispatch(targetUrl, payload);
     }
 
     async sendErrorAlert(title: string, error: string): Promise<void> {
@@ -248,7 +367,10 @@ export class DiscordWebhookAdapter implements INotifierPort {
                 signal: AbortSignal.timeout(4000),
             });
         } catch (err: unknown) {
-            console.warn("[DiscordWebhook] Échec d'envoi du webhook Discord:", err);
+            console.warn(
+                "[DiscordWebhook] Échec d'envoi du webhook Discord:",
+                sanitizeWebhookError(err, url)
+            );
         }
     }
 }
