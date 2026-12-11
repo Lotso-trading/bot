@@ -511,3 +511,103 @@ Deno.test("polygonChain - expose l'ID Polygon PoS (137) et multicall3 sans impor
         "0xca11bde05977b3631167028862be2a173976ca11"
     );
 });
+
+Deno.test("DryRunExecutorAdapter - rejette le slippage excessif si currentMarketPrice absent et plafonne le +0.2% à maxSlippagePercent", async () => {
+    const origFetch = globalThis.fetch;
+
+    try {
+        // 1. Si currentMarketPrice n'était pas fourni et que /price renvoie +40% -> CLOB_REJECTION
+        globalThis.fetch = (async () =>
+            new Response(JSON.stringify({ price: "0.70" }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            })) as typeof globalThis.fetch;
+
+        const dryExecutor = new DryRunExecutorAdapter("https://clob.polymarket.com", 1000);
+        await assertRejects(
+            () =>
+                dryExecutor.executeBuy(makeTrade({ price: 0.5 }), 20, {
+                    targetPrice: 0.5,
+                    maxSlippagePercent: 2.0,
+                }),
+            Error,
+            "CLOB_REJECTION"
+        );
+
+        // 2. Si le carnet est à +1.8% (0.509 <= 0.51), le +0.2% simulé est plafonné à 0.51 (+2.00%)
+        const executed = await dryExecutor.executeBuy(makeTrade({ price: 0.5 }), 20, {
+            currentMarketPrice: 0.509,
+            targetPrice: 0.5,
+            maxSlippagePercent: 2.0,
+        });
+        assertEquals(executed.executedPrice <= 0.51, true);
+        assertEquals(executed.slippagePercent <= 2.0001, true);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+Deno.test("ReplicateTradeUseCase - throttle TAILLE_SOUS_MINIMUM dans trades tout en gardant tous les signaux whale_trades", async () => {
+    const recordedTrades: ExecutedTrade[] = [];
+    const recordedSignals: string[] = [];
+
+    const apiClient: IApiClientPort = {
+        getActiveTargets: () => Promise.resolve([]),
+        getBotConfig: () =>
+            Promise.resolve({
+                ...DEFAULT_RISK_CONFIG,
+                isBotRunning: true,
+                dryRun: true,
+                balancePercentPerTrade: 0.1,
+                minTradeSizeUsdc: 1.5,
+                minTradeBehavior: "SKIP",
+                minCashReserveUsdc: 2.0,
+                simulatedBalanceUsdc: 14.91,
+                maxAllocatedCapitalUsdc: 0,
+            }),
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: () => Promise.resolve([]),
+        getMetrics: () =>
+            Promise.resolve({
+                realizedPnlUsdc: 0,
+                dailyRealizedPnlUsdc: 0,
+                peakRealizedPnlUsdc: 0,
+                initialCapitalUsdc: 14.91,
+                availableCashUsdc: 14.91,
+            }),
+        recordTrade: (t) => {
+            recordedTrades.push(t);
+            return Promise.resolve(t);
+        },
+        recordWhaleTrade: (wt) => {
+            recordedSignals.push(wt.detectedTradeId);
+            return Promise.resolve(wt);
+        },
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+
+    const executor: IExecutorPort = {
+        getAvailableBalanceUsdc: () => Promise.resolve(14.91),
+        getCurrentBestPrice: () => Promise.resolve(0.5),
+        executeBuy: () => Promise.reject(new Error("Ne devrait pas être appelé")),
+        executeSell: () => Promise.reject(new Error("Ne devrait pas être appelé")),
+    };
+
+    const notifier: INotifierPort = {
+        sendBuyAlert: () => Promise.resolve(),
+        sendSellAlert: () => Promise.resolve(),
+        sendRejectionAlert: () => Promise.resolve(),
+        sendErrorAlert: () => Promise.resolve(),
+    };
+
+    const useCase = new ReplicateTradeUseCase(apiClient, executor, notifier);
+    const target = makeTarget();
+
+    await useCase.execute(makeTrade({ id: "dt-min-1" }), target);
+    await useCase.execute(makeTrade({ id: "dt-min-2" }), target);
+
+    assertEquals(recordedSignals, ["dt-min-1", "dt-min-2"]);
+    assertEquals(recordedTrades.length, 1);
+    assertEquals(recordedTrades[0]?.rejectionReason?.includes("TAILLE_SOUS_MINIMUM"), true);
+});

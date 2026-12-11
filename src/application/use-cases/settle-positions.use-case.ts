@@ -215,7 +215,7 @@ export class SettlePositionsUseCase {
         }
 
         try {
-            const markets = await this.apiClient.getUnresolvedWhaleTradeMarkets(30);
+            const markets = await this.apiClient.getUnresolvedWhaleTradeMarkets(100);
             if (markets.length === 0) return;
 
             const validMarkets = markets.filter(

@@ -38,7 +38,13 @@ export class ReplicateTradeUseCase {
     private readonly lastRejectionPersistedAt: Map<string, number> = new Map();
     private readonly inFlightBuyByCondition: Map<string, Promise<unknown>> = new Map();
     private readonly rejectionThrottleMs = 5 * 60 * 1000;
-    private readonly throttledRejectionPrefixes = ["SOLDE_INSUFFISANT", "COOLDOWN_ANTI_RAFALE"];
+    private readonly throttledRejectionPrefixes = [
+        "SOLDE_INSUFFISANT",
+        "COOLDOWN_ANTI_RAFALE",
+        "TAILLE_SOUS_MINIMUM",
+        "EXPOSITION_MAX_BALEINE_ATTEINTE",
+        "EXPOSITION_MAX_MARCHE_ATTEINTE",
+    ];
     private maxObservedCooldownMs = 0;
     private lastKnownEffectiveBalanceLive: number | undefined;
     private lastKnownEffectiveBalanceDryRun: number | undefined;
