@@ -14,7 +14,6 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
     private isRunning = false;
     private client: PublicClient | null = null;
     private unwatch: (() => void) | null = null;
-    private readonly debugLogging: boolean;
 
     // Topic standard de l'événement OrderFilled sur les contrats CTF Polymarket V2
     private readonly orderFilledTopic =
@@ -23,10 +22,9 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
     constructor(
         private readonly rpcUrl: string,
         private readonly exchangeAddress: string,
-        private readonly wsRpcUrl?: string
-    ) {
-        this.debugLogging = Deno.env.get("DEBUG_POLYGON_RPC") === "true";
-    }
+        private readonly wsRpcUrl?: string,
+        private readonly debugLogging = false
+    ) {}
 
     async start(targets: TargetTrader[], onTrade: OnTradeCallback): Promise<void> {
         this.updateTargets(targets);

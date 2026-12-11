@@ -13,11 +13,12 @@ import {
     type BalanceAllowanceFetcher,
     type BalanceAllowanceResult,
     createPolymarketSecureClient,
+    type PolymarketClientOverrides,
     type SecureClientLike,
 } from "./polymarket-client.factory.ts";
 import { PolymarketRedeemerAdapter } from "./polymarket-redeemer.adapter.ts";
 
-export interface PolymarketClobAdapterDependencies {
+export interface PolymarketClobAdapterDependencies extends PolymarketClientOverrides {
     clientFactory?: () => Promise<SecureClientLike>;
     balanceFetcher?: BalanceAllowanceFetcher;
     redeemer?: PolymarketRedeemerAdapter;
@@ -53,12 +54,12 @@ export class PolymarketClobAdapter implements IExecutorPort {
     private readonly balanceCacheTtlMs = 5_000;
 
     constructor(
-        _host: string,
+        private readonly host: string,
         private readonly privateKeyValue: string,
         private readonly signatureType = 1,
         private readonly funderAddress?: string,
         private readonly relayerUrl = "https://relayer-v2.polymarket.com",
-        private readonly rpcUrl = "https://polygon-rpc.com",
+        private readonly rpcUrl = "https://polygon-bor-rpc.publicnode.com",
         private readonly deps?: PolymarketClobAdapterDependencies
     ) {
         this.redeemer =
@@ -70,8 +71,24 @@ export class PolymarketClobAdapter implements IExecutorPort {
                 this.rpcUrl,
                 this.relayerUrl,
                 false,
-                () => this.getClient()
+                () => this.getClient(),
+                this.buildClientOverrides()
             );
+    }
+
+    private buildClientOverrides(): PolymarketClientOverrides {
+        return {
+            clobApiUrl: this.deps?.clobApiUrl ?? this.host,
+            relayerUrl: this.deps?.relayerUrl ?? this.relayerUrl,
+            dataApiUrl: this.deps?.dataApiUrl,
+            relayerApiKey: this.deps?.relayerApiKey,
+            relayerApiKeyAddress: this.deps?.relayerApiKeyAddress,
+            builderApiKey: this.deps?.builderApiKey,
+            builderSecret: this.deps?.builderSecret,
+            builderPassphrase: this.deps?.builderPassphrase,
+            ctfExchangeAddress: this.deps?.ctfExchangeAddress,
+            negRiskExchangeAddress: this.deps?.negRiskExchangeAddress,
+        };
     }
 
     private getClient(): Promise<SecureClientLike> {
@@ -83,6 +100,7 @@ export class PolymarketClobAdapter implements IExecutorPort {
                       funderAddress: this.funderAddress,
                       signatureType: this.signatureType,
                       rpcUrl: this.rpcUrl,
+                      ...this.buildClientOverrides(),
                   });
 
             const pending = loader.catch((err: unknown) => {

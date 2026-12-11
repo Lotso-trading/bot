@@ -70,8 +70,31 @@ export class DryRunExecutorAdapter implements IExecutorPort {
             options?.currentMarketPrice ??
             (await this.getCurrentBestPrice(priceTokenId, "BUY")) ??
             trade.price;
-        // Simulation d'un micro-slippage de marché (0.2%)
-        const executedPrice = Math.min(0.99, marketPrice * 1.002);
+        const referencePrice =
+            options?.targetPrice && options.targetPrice > 0 ? options.targetPrice : trade.price;
+        let maxAllowedPrice: number | undefined;
+        if (
+            options?.maxSlippagePercent !== undefined &&
+            Number.isFinite(options.maxSlippagePercent) &&
+            options.maxSlippagePercent >= 0 &&
+            referencePrice > 0
+        ) {
+            maxAllowedPrice = referencePrice * (1 + options.maxSlippagePercent / 100);
+            if (marketPrice > maxAllowedPrice) {
+                const observedSlippage = ((marketPrice - referencePrice) / referencePrice) * 100;
+                throw new Error(
+                    `CLOB_REJECTION (Slippage excessif en simulation: +${observedSlippage.toFixed(2)}% > Max: +${options.maxSlippagePercent.toFixed(2)}%)`
+                );
+            }
+        }
+
+        // Simulation d'un micro-slippage de marché (0.2%) plafonné au maxPrice toléré
+        const simulatedPrice = marketPrice * 1.002;
+        const boundedPrice =
+            maxAllowedPrice !== undefined
+                ? Math.min(simulatedPrice, maxAllowedPrice)
+                : simulatedPrice;
+        const executedPrice = Math.min(0.99, Math.max(0.001, Number(boundedPrice.toFixed(6))));
         const shares = Math.floor((sizeUsdc / executedPrice) * 100) / 100;
         const actualCost = Math.round(shares * executedPrice * 100) / 100;
         const slippagePercent = ((executedPrice - trade.price) / trade.price) * 100;
@@ -108,9 +131,33 @@ export class DryRunExecutorAdapter implements IExecutorPort {
         position: OpenPosition,
         sharesToSell: number,
         marketPrice: number,
-        targetAddress: string
+        targetAddress: string,
+        options?: ExecutionOptions
     ): Promise<ExecutedTrade> {
-        const executedPrice = Math.max(0.01, marketPrice * 0.998); // Micro slippage vente
+        const referencePrice =
+            options?.targetPrice && options.targetPrice > 0 ? options.targetPrice : marketPrice;
+        let minAllowedPrice: number | undefined;
+        if (
+            options?.maxSlippagePercent !== undefined &&
+            Number.isFinite(options.maxSlippagePercent) &&
+            options.maxSlippagePercent >= 0 &&
+            referencePrice > 0
+        ) {
+            minAllowedPrice = referencePrice * (1 - options.maxSlippagePercent / 100);
+            if (marketPrice < minAllowedPrice) {
+                const observedSlippage = ((referencePrice - marketPrice) / referencePrice) * 100;
+                throw new Error(
+                    `CLOB_REJECTION (Slippage vente excessif en simulation: -${observedSlippage.toFixed(2)}% > Max: ${options.maxSlippagePercent.toFixed(2)}%)`
+                );
+            }
+        }
+
+        const simulatedPrice = marketPrice * 0.998; // Micro slippage vente
+        const boundedPrice =
+            minAllowedPrice !== undefined
+                ? Math.max(simulatedPrice, minAllowedPrice)
+                : simulatedPrice;
+        const executedPrice = Math.min(0.999, Math.max(0.01, Number(boundedPrice.toFixed(6))));
         const proceeds = Math.round(sharesToSell * executedPrice * 100) / 100;
 
         this.simulatedBalanceUsdc += proceeds;

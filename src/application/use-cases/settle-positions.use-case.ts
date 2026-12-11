@@ -1,4 +1,8 @@
-import type { BatchWhaleTradeResolutionItem, ClosePositionInput } from "@lotso-trading/shared";
+import type {
+    BatchWhaleTradeResolutionItem,
+    ClosePositionInput,
+    OpenPosition,
+} from "@lotso-trading/shared";
 import { mapWithConcurrency } from "../../common/async-pool.ts";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
 
@@ -54,10 +58,18 @@ export class SettlePositionsUseCase {
 
     constructor(
         private readonly apiClient: IApiClientPort,
-        private readonly clobApiUrl = "https://clob.polymarket.com",
+        private clobApiUrl = "https://clob.polymarket.com",
         private readonly gammaApiUrl = "https://gamma-api.polymarket.com",
-        private readonly concurrency = 5
+        private readonly concurrency = 5,
+        private readonly shouldIncludeSimulation?: () => boolean
     ) {}
+
+    setClobApiUrl(clobApiUrl: string): void {
+        const trimmed = clobApiUrl.trim();
+        if (trimmed) {
+            this.clobApiUrl = trimmed;
+        }
+    }
 
     async execute(): Promise<SettlePositionsResult> {
         if (this.inFlightPromise) {
@@ -71,12 +83,39 @@ export class SettlePositionsUseCase {
         return await this.inFlightPromise;
     }
 
+    private async fetchOpenPositionsAcrossModes(): Promise<OpenPosition[]> {
+        const [activePositions, simPositions] = await Promise.all([
+            this.apiClient.getAllOpenPositions(),
+            this.apiClient.getAllOpenPositions(true),
+        ]);
+        const deduped = new Map<string, OpenPosition>();
+        for (const pos of [...activePositions, ...simPositions]) {
+            const key = pos.id || `${pos.conditionId}:${pos.assetAddress}:${String(pos.isDryRun)}`;
+            if (!deduped.has(key)) {
+                deduped.set(key, pos);
+            }
+        }
+        return Array.from(deduped.values());
+    }
+
     private async runCheck(): Promise<SettlePositionsResult> {
         if (!this.apiClient.closePosition) {
             return { settledCount: 0, wonConditionIds: [], redeemableConditionIds: [] };
         }
 
-        const openPositions = await this.apiClient.getAllOpenPositions();
+        let includeSimu = Boolean(this.shouldIncludeSimulation?.());
+        if (!includeSimu && typeof this.apiClient.getActiveTargets === "function") {
+            try {
+                const activeTargets = await this.apiClient.getActiveTargets();
+                includeSimu = activeTargets.some((t) => Boolean(t.simulationMode));
+            } catch {
+                // Conserve le mode par défaut
+            }
+        }
+
+        const openPositions = includeSimu
+            ? await this.fetchOpenPositionsAcrossModes()
+            : await this.apiClient.getAllOpenPositions();
         let settledCount = 0;
         const wonConditionIds: string[] = [];
         const redeemableConditionIds: string[] = [];
@@ -123,18 +162,22 @@ export class SettlePositionsUseCase {
             }
 
             try {
-                const closed = await this.apiClient.closePosition(pos.conditionId, {
-                    positionId: pos.id,
-                    assetAddress: pos.assetAddress,
-                    closeReason,
-                    ...(resolution.winningOutcome
-                        ? { winningOutcome: resolution.winningOutcome }
-                        : {}),
-                    ...(payoutPricePerShare !== undefined ? { payoutPricePerShare } : {}),
-                    endDate: resolution.endDate,
-                    settledPayoutUsdc,
-                    closedAt: Date.now(),
-                });
+                const closed = await this.apiClient.closePosition(
+                    pos.conditionId,
+                    {
+                        positionId: pos.id,
+                        assetAddress: pos.assetAddress,
+                        closeReason,
+                        ...(resolution.winningOutcome
+                            ? { winningOutcome: resolution.winningOutcome }
+                            : {}),
+                        ...(payoutPricePerShare !== undefined ? { payoutPricePerShare } : {}),
+                        endDate: resolution.endDate,
+                        settledPayoutUsdc,
+                        closedAt: Date.now(),
+                    },
+                    Boolean(pos.isDryRun)
+                );
 
                 if (closed) {
                     settledCount++;
@@ -172,7 +215,7 @@ export class SettlePositionsUseCase {
         }
 
         try {
-            const markets = await this.apiClient.getUnresolvedWhaleTradeMarkets(30);
+            const markets = await this.apiClient.getUnresolvedWhaleTradeMarkets(100);
             if (markets.length === 0) return;
 
             const validMarkets = markets.filter(

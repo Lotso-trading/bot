@@ -4,10 +4,10 @@
     "build": "9",
     "exports": "./src/main.ts",
     "imports": {
-        "@lotso-trading/shared": "npm:@lotso-trading/shared@1.0.0-develop.17",
-        "@polymarket/client": "npm:@polymarket/client@^0.21.0",
-        "viem": "npm:viem@2.58.10",
-        "ws": "npm:ws@^8.23.1",
+        "@lotso-trading/shared": "npm:@lotso-trading/shared@1.2.1",
+        "@polymarket/client": "npm:@polymarket/client@^0.23.0",
+        "viem": "npm:viem@2.58.13",
+        "ws": "npm:ws@^8.23.2",
         "zod": "npm:zod@^4.6.7"
     },
     "compilerOptions": {
