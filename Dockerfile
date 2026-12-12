@@ -26,4 +26,4 @@ RUN --mount=type=secret,id=github_token \
 
 USER deno
 
-CMD ["deno", "run", "--cached-only", "--v8-flags=--optimize-for-size,--max-old-space-size=96,--max-semi-space-size=2", "--allow-env", "--allow-read=/app,/deno-dir,/tmp", "--allow-net", "--allow-sys=hostname,cpus,networkInterfaces,uid,gid,osRelease,homedir", "src/main.ts"]
+CMD ["deno", "run", "--cached-only", "--v8-flags=--max-old-space-size=256,--max-semi-space-size=8", "--allow-env", "--allow-read=/app,/deno-dir,/tmp", "--allow-net", "--allow-sys=hostname,cpus,networkInterfaces,uid,gid,osRelease,homedir", "src/main.ts"]
