@@ -4,6 +4,12 @@ import {
     resolveEffectiveTargetRules,
     type TargetTrader,
 } from "@lotso-trading/shared";
+import {
+    evaluateResolutionHorizon,
+    type RiskConfigWithHorizon,
+    resolveEffectiveMaxResolutionDays,
+    type TargetWithHorizon,
+} from "../../common/market-horizon.ts";
 
 export type EvaluationOutcome =
     | { readonly isValid: true; readonly slippagePercent: number }
@@ -59,6 +65,16 @@ export class EvaluateTradeUseCase {
                 isValid: false,
                 reason: `COTE_TROP_ELEVEE (Cote: ${trade.price.toFixed(3)} > Max: ${rules.maxPrice.toFixed(3)})`,
             };
+        }
+
+        // 1b. Filtre d'horizon maximal (si endDate déjà connue sur le trade)
+        const maxDays = resolveEffectiveMaxResolutionDays(
+            riskConfig as RiskConfigWithHorizon,
+            target as TargetWithHorizon
+        );
+        const horizonCheck = evaluateResolutionHorizon(trade.endDate, maxDays);
+        if (!horizonCheck.isValid) {
+            return horizonCheck;
         }
 
         return { isValid: true };

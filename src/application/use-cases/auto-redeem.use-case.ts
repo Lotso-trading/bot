@@ -147,10 +147,19 @@ export class AutoRedeemUseCase {
                     ? await this.apiClient.getUnredeemedWinningPositions(true)
                     : [];
             const deduped = new Map<string, OpenPosition>();
-            for (const pos of [...activeUnredeemed, ...simUnredeemed]) {
+            for (const pos of activeUnredeemed) {
                 const key = pos.id || `${pos.conditionId}:${String(pos.isDryRun)}`;
                 if (!deduped.has(key)) {
                     deduped.set(key, pos);
+                }
+            }
+            for (const pos of simUnredeemed) {
+                const normalizedSimPos = pos.isDryRun !== false ? { ...pos, isDryRun: true } : pos;
+                const key =
+                    normalizedSimPos.id ||
+                    `${normalizedSimPos.conditionId}:${String(normalizedSimPos.isDryRun)}`;
+                if (!deduped.has(key)) {
+                    deduped.set(key, normalizedSimPos);
                 }
             }
             const unredeemed = Array.from(deduped.values());

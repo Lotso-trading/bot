@@ -1464,3 +1464,92 @@ Deno.test("BotRunner - route position:closed(isDryRun=true) vers dryRunExecutor 
         globalThis.fetch = origFetch;
     }
 });
+
+Deno.test("BotRunner - ignore les config:updated redondants et n'émet pas de heartbeat en boucle", async () => {
+    const riskConfig: RiskConfig = {
+        ...DEFAULT_RISK_CONFIG,
+        dryRun: true,
+        isBotRunning: true,
+        maxCapPerTradeUsdc: 20,
+    };
+
+    const heartbeats: Array<{ dryRun?: boolean }> = [];
+    const sentLogs: CreateBotLogInput[] = [];
+    const wsClient = new MockWsClient();
+
+    const apiClient: IApiClientPort & {
+        setWsConnected: (c: boolean) => void;
+        setCachedBotConfig: (c: RiskConfig, wsLive?: boolean) => void;
+    } = {
+        getRuntimeConfig: () => Promise.resolve(makeRuntimeConfig({ polymarketPrivateKey: "" })),
+        getActiveTargets: () => Promise.resolve([]),
+        getBotConfig: () => Promise.resolve(riskConfig),
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: () => Promise.resolve([]),
+        recordTrade: (t) => Promise.resolve(t),
+        sendHeartbeat: (_v, dryRun) => {
+            heartbeats.push({ dryRun });
+            return Promise.resolve();
+        },
+        sendShutdown: () => Promise.resolve(),
+        sendLogsBatch: (entries) => {
+            sentLogs.push(...entries);
+            return Promise.resolve();
+        },
+        setWsConnected: () => {},
+        setCachedBotConfig: () => {},
+    };
+
+    const botLogger = new BotLogger(
+        {
+            sendLogsBatch: async (entries) => {
+                await apiClient.sendLogsBatch?.(entries);
+            },
+        },
+        { consoleEcho: false, flushIntervalMs: 10_000 }
+    );
+
+    const runner = new BotRunner({
+        bootstrapConfig: makeBootstrapConfig(),
+        apiClient,
+        wsClient,
+        botLogger,
+        createNotifier: () =>
+            new DiscordWebhookAdapter(undefined, () =>
+                Promise.resolve(new Response(null, { status: 204 }))
+            ),
+        createTracker: () => ({
+            start: () => Promise.resolve(),
+            updateTargets: () => {},
+            stop: () => Promise.resolve(),
+        }),
+        registerSignalListeners: false,
+        reconcileIntervalMs: 60_000,
+    });
+    await runner.start();
+
+    const heartbeatsAfterBoot = heartbeats.length;
+    await botLogger.flush();
+    const reloadsAfterBoot = sentLogs.filter((l) => l.category === "RISK_CONFIG_RELOADED").length;
+
+    // 1. Doublon exact + changement isBotOnline uniquement -> 0 reload, 0 heartbeat
+    await wsClient.emitConfigUpdated({ ...riskConfig });
+    await wsClient.emitConfigUpdated({ ...riskConfig, isBotOnline: true });
+    await botLogger.flush();
+    assertEquals(heartbeats.length, heartbeatsAfterBoot);
+    assertEquals(
+        sentLogs.filter((l) => l.category === "RISK_CONFIG_RELOADED").length,
+        reloadsAfterBoot
+    );
+
+    // 2. Changement réel de paramètre sans bascule dryRun -> 1 reload loggé, 0 heartbeat écho
+    await wsClient.emitConfigUpdated({ ...riskConfig, maxCapPerTradeUsdc: 35 });
+    await botLogger.flush();
+    assertEquals(heartbeats.length, heartbeatsAfterBoot);
+    assertEquals(
+        sentLogs.filter((l) => l.category === "RISK_CONFIG_RELOADED").length,
+        reloadsAfterBoot + 1
+    );
+
+    await runner.stop();
+});

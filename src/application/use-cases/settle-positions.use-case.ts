@@ -176,7 +176,7 @@ export class SettlePositionsUseCase {
                         settledPayoutUsdc,
                         closedAt: Date.now(),
                     },
-                    Boolean(pos.isDryRun)
+                    pos.isDryRun !== false
                 );
 
                 if (closed) {

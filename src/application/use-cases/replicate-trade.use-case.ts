@@ -15,6 +15,12 @@ import {
     type WhaleTradeBotAction,
     type WhaleTradeRecord,
 } from "@lotso-trading/shared";
+import {
+    MarketHorizonResolver,
+    type RiskConfigWithHorizon,
+    resolveEffectiveMaxResolutionDays,
+    type TargetWithHorizon,
+} from "../../common/market-horizon.ts";
 import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
 import type { IExecutorPort } from "../../domain/ports/executor.port.ts";
@@ -44,6 +50,7 @@ export class ReplicateTradeUseCase {
         "TAILLE_SOUS_MINIMUM",
         "EXPOSITION_MAX_BALEINE_ATTEINTE",
         "EXPOSITION_MAX_MARCHE_ATTEINTE",
+        "HORIZON_TROP_LOINTAIN",
     ];
     private maxObservedCooldownMs = 0;
     private lastKnownEffectiveBalanceLive: number | undefined;
@@ -52,15 +59,28 @@ export class ReplicateTradeUseCase {
     private buyQueue: Promise<unknown> = Promise.resolve();
     private liveExecutor: IExecutorPort;
     private dryRunExecutor: IExecutorPort;
+    private readonly horizonResolver: MarketHorizonResolver;
 
     constructor(
         private readonly apiClient: IApiClientPort,
         liveExecutor: IExecutorPort,
         private readonly notifier: INotifierPort,
-        dryRunExecutor?: IExecutorPort
+        dryRunExecutor?: IExecutorPort,
+        options?: {
+            clobApiUrl?: string;
+            gammaApiUrl?: string;
+            horizonResolver?: MarketHorizonResolver;
+        }
     ) {
         this.liveExecutor = liveExecutor;
         this.dryRunExecutor = dryRunExecutor ?? liveExecutor;
+        this.horizonResolver =
+            options?.horizonResolver ??
+            new MarketHorizonResolver(options?.clobApiUrl, options?.gammaApiUrl);
+    }
+
+    setClobApiUrl(clobApiUrl: string): void {
+        this.horizonResolver.setClobApiUrl(clobApiUrl);
     }
 
     setExecutors(liveExecutor: IExecutorPort, dryRunExecutor?: IExecutorPort): void {
@@ -389,18 +409,32 @@ export class ReplicateTradeUseCase {
             return null;
         }
 
+        const maxResolutionDays = resolveEffectiveMaxResolutionDays(
+            config as RiskConfigWithHorizon,
+            target as TargetWithHorizon
+        );
         const priceTokenId = trade.assetAddress || trade.conditionId;
-        const [currentPrice, alreadyExecuted] = await Promise.all([
+        const [currentPrice, alreadyExecuted, resolvedEndDate] = await Promise.all([
             targetExecutor.getCurrentBestPrice(priceTokenId, "BUY"),
             !isTargetDryRun && this.apiClient.hasExecutedTrade
                 ? this.apiClient.hasExecutedTrade(trade.id, trade.transactionHash)
                 : Promise.resolve(false),
+            !trade.endDate && maxResolutionDays > 0
+                ? this.horizonResolver.resolveEndDate(trade.conditionId)
+                : Promise.resolve(trade.endDate),
         ]);
-        const evaluation = this.evaluateTrade.evaluate(trade, currentPrice, config, target);
+        const effectiveTrade: DetectedTrade =
+            !trade.endDate && resolvedEndDate ? { ...trade, endDate: resolvedEndDate } : trade;
+        const evaluation = this.evaluateTrade.evaluate(
+            effectiveTrade,
+            currentPrice,
+            config,
+            target
+        );
 
         if (!evaluation.isValid) {
             await this.handleRejection(
-                trade,
+                effectiveTrade,
                 target,
                 evaluation.reason,
                 isTargetDryRun,
@@ -419,14 +453,14 @@ export class ReplicateTradeUseCase {
 
         const allocatedSizeUsdc = simulation.finalOrderUsdc;
         console.log(
-            `[ReplicateTrade] Exécution ACHAT pour ${target.alias} sur ${trade.marketQuestion} (${allocatedSizeUsdc.toFixed(2)} USDC)`
+            `[ReplicateTrade] Exécution ACHAT pour ${target.alias} sur ${effectiveTrade.marketQuestion} (${allocatedSizeUsdc.toFixed(2)} USDC)`
         );
 
         let executedRaw: ExecutedTrade;
         try {
-            executedRaw = await targetExecutor.executeBuy(trade, allocatedSizeUsdc, {
+            executedRaw = await targetExecutor.executeBuy(effectiveTrade, allocatedSizeUsdc, {
                 maxSlippagePercent: rules.maxSlippagePercent,
-                targetPrice: trade.price,
+                targetPrice: effectiveTrade.price,
                 orderType: "FAK",
                 ...(currentPrice !== null ? { currentMarketPrice: currentPrice } : {}),
             });
@@ -434,11 +468,11 @@ export class ReplicateTradeUseCase {
             const msg = err instanceof Error ? err.message : String(err);
             if (msg.startsWith("CLOB_REJECTION")) {
                 await this.handleRejection(
-                    trade,
+                    effectiveTrade,
                     target,
                     msg,
                     isTargetDryRun,
-                    buildIntendedSnapshot(currentPrice ?? trade.price),
+                    buildIntendedSnapshot(currentPrice ?? effectiveTrade.price),
                     rules.notifications
                 );
                 return null;
@@ -448,8 +482,8 @@ export class ReplicateTradeUseCase {
         const executed: ExecutedTrade = {
             ...executedRaw,
             isDryRun: isTargetDryRun,
-            whaleShares: executedRaw.whaleShares ?? trade.sizeShares,
-            whaleSizeUsdc: executedRaw.whaleSizeUsdc ?? trade.sizeUsdc,
+            whaleShares: executedRaw.whaleShares ?? effectiveTrade.sizeShares,
+            whaleSizeUsdc: executedRaw.whaleSizeUsdc ?? effectiveTrade.sizeUsdc,
         };
         const now = Date.now();
         const cooldownMs = rules.buyCooldownSeconds * 1000;
@@ -461,7 +495,7 @@ export class ReplicateTradeUseCase {
         );
         await Promise.all([
             this.apiClient.recordTrade(executed),
-            this.recordWhaleSignal(trade, target, {
+            this.recordWhaleSignal(effectiveTrade, target, {
                 isDryRun: executed.isDryRun,
                 botAction: "REPLICATED",
                 botTradeId: executed.id,
@@ -615,7 +649,9 @@ export class ReplicateTradeUseCase {
         notifications?: TargetNotificationConfig
     ): Promise<void> {
         const now = Date.now();
-        const rejectionCategory = classifyRejectionCategory(reason);
+        const rejectionCategory = reason.startsWith("HORIZON_TROP_LOINTAIN")
+            ? "RISK_LIMITS"
+            : classifyRejectionCategory(reason);
         const rejectedTradeId = `rej_${now}_${Math.random().toString(36).substring(2, 7)}`;
 
         const matchedPrefix = this.throttledRejectionPrefixes.find((prefix) =>

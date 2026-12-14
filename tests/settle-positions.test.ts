@@ -295,3 +295,92 @@ Deno.test("SettlePositionsUseCase - réconcilie aussi les marchés des rejets/ba
         globalThis.fetch = originalFetch;
     }
 });
+
+Deno.test("SettlePositionsUseCase - clôture les positions legacy sans isDryRun (null/undefined) en dry-run strict sans jamais passer false", async () => {
+    const originalFetch = globalThis.fetch;
+    const cidNull = "0xaaaa111122223333444455556666777788889999000011112222333344445555";
+    const cidUndef = "0xbbbb111122223333444455556666777788889999000011112222333344445555";
+    const cidLive = "0xcccc111122223333444455556666777788889999000011112222333344445555";
+
+    const basePos = createOpenPosition();
+    const positions: OpenPosition[] = [
+        createOpenPosition({
+            id: "pos_legacy_null",
+            conditionId: cidNull,
+            outcomeLabel: "Yes",
+            isDryRun: null as unknown as boolean,
+        }),
+        createOpenPosition({
+            id: "pos_legacy_undef",
+            conditionId: cidUndef,
+            outcomeLabel: "Yes",
+            isDryRun: undefined,
+        }),
+        createOpenPosition({
+            id: "pos_strict_live",
+            conditionId: cidLive,
+            outcomeLabel: "Yes",
+            isDryRun: false,
+        }),
+    ];
+
+    const capturedCalls: Array<{
+        conditionId: string;
+        positionId?: string;
+        isDryRun?: boolean;
+    }> = [];
+
+    const mockApiClient: IApiClientPort = {
+        getActiveTargets: () => Promise.resolve([]),
+        getBotConfig: () => Promise.reject(new Error("not used")),
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: () => Promise.resolve(positions),
+        recordTrade: () => Promise.reject(new Error("not used")),
+        closePosition: (conditionId: string, payload: ClosePositionInput, isDryRun?: boolean) => {
+            capturedCalls.push({
+                conditionId,
+                positionId: payload.positionId,
+                isDryRun,
+            });
+            return Promise.resolve({
+                ...basePos,
+                conditionId,
+                id: payload.positionId ?? "pos_closed",
+                status: "CLOSED",
+                closeReason: payload.closeReason,
+                settledPayoutUsdc: payload.settledPayoutUsdc,
+            });
+        },
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+
+    globalThis.fetch = ((url: string | URL | Request) => {
+        const urlStr = String(url);
+        if (urlStr.includes("clob.polymarket.com/markets/")) {
+            return Promise.resolve(
+                new Response(
+                    JSON.stringify({
+                        closed: true,
+                        tokens: [{ outcome: "Yes", winner: true }],
+                    }),
+                    { status: 200 }
+                )
+            );
+        }
+        return Promise.resolve(new Response("[]", { status: 200 }));
+    }) as typeof fetch;
+
+    try {
+        const useCase = new SettlePositionsUseCase(mockApiClient);
+        await useCase.execute();
+
+        assertEquals(capturedCalls.length, 3);
+        const byId = new Map(capturedCalls.map((c) => [c.positionId, c.isDryRun]));
+        assertEquals(byId.get("pos_legacy_null"), true);
+        assertEquals(byId.get("pos_legacy_undef"), true);
+        assertEquals(byId.get("pos_strict_live"), false);
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
