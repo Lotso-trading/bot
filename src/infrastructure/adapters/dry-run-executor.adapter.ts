@@ -1,6 +1,10 @@
 import type { DetectedTrade, ExecutedTrade, OpenPosition } from "@lotso-trading/shared";
 import { fetchJson } from "../../common/http-client.ts";
 import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
+import {
+    DEFAULT_MAX_NEGATIVE_SLIPPAGE_PERCENT,
+    evaluateBuyNegativeSlippage,
+} from "../../common/slippage-guard.ts";
 import type { ExecutionOptions, IExecutorPort } from "../../domain/ports/executor.port.ts";
 
 export class DryRunExecutorAdapter implements IExecutorPort {
@@ -84,6 +88,24 @@ export class DryRunExecutorAdapter implements IExecutorPort {
                 const observedSlippage = ((marketPrice - referencePrice) / referencePrice) * 100;
                 throw new Error(
                     `CLOB_REJECTION (Slippage excessif en simulation: +${observedSlippage.toFixed(2)}% > Max: +${options.maxSlippagePercent.toFixed(2)}%)`
+                );
+            }
+        }
+        const maxNegativeSlippagePercent =
+            options?.maxNegativeSlippagePercent !== undefined &&
+            Number.isFinite(options.maxNegativeSlippagePercent) &&
+            options.maxNegativeSlippagePercent >= 0
+                ? Math.min(100, options.maxNegativeSlippagePercent)
+                : DEFAULT_MAX_NEGATIVE_SLIPPAGE_PERCENT;
+        if (referencePrice > 0) {
+            const negCheck = evaluateBuyNegativeSlippage(
+                marketPrice,
+                referencePrice,
+                maxNegativeSlippagePercent
+            );
+            if (!negCheck.isValid) {
+                throw new Error(
+                    `CLOB_REJECTION (Slippage négatif excessif en simulation: ${negCheck.observedSlippagePercent.toFixed(2)}% < Min: -${maxNegativeSlippagePercent.toFixed(2)}%)`
                 );
             }
         }

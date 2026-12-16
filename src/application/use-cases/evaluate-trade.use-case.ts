@@ -10,6 +10,12 @@ import {
     resolveEffectiveMaxResolutionDays,
     type TargetWithHorizon,
 } from "../../common/market-horizon.ts";
+import {
+    evaluateBuyNegativeSlippage,
+    type RiskConfigWithSlippageGuard,
+    resolveEffectiveMaxNegativeSlippagePercent,
+    type TargetWithSlippageGuard,
+} from "../../common/slippage-guard.ts";
 
 export type EvaluationOutcome =
     | { readonly isValid: true; readonly slippagePercent: number }
@@ -114,6 +120,21 @@ export class EvaluateTradeUseCase {
                 return {
                     isValid: false,
                     reason: `SLIPPAGE_EXCESSIF (Slippage: +${slippage.toFixed(2)}% > Max: +${rules.maxSlippagePercent.toFixed(2)}%)`,
+                };
+            }
+            const maxNegativeSlippagePercent = resolveEffectiveMaxNegativeSlippagePercent(
+                riskConfig as RiskConfigWithSlippageGuard,
+                target as TargetWithSlippageGuard
+            );
+            const negSlippageCheck = evaluateBuyNegativeSlippage(
+                currentMarketPrice,
+                trade.price,
+                maxNegativeSlippagePercent
+            );
+            if (!negSlippageCheck.isValid) {
+                return {
+                    isValid: false,
+                    reason: negSlippageCheck.reason,
                 };
             }
             return {

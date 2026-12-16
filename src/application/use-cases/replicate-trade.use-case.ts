@@ -22,6 +22,12 @@ import {
     type TargetWithHorizon,
 } from "../../common/market-horizon.ts";
 import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
+import {
+    type RiskConfigWithSlippageGuard,
+    resolveBotRejectionCategory,
+    resolveEffectiveMaxNegativeSlippagePercent,
+    type TargetWithSlippageGuard,
+} from "../../common/slippage-guard.ts";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
 import type { IExecutorPort } from "../../domain/ports/executor.port.ts";
 import type { INotifierPort } from "../../domain/ports/notifier.port.ts";
@@ -456,10 +462,15 @@ export class ReplicateTradeUseCase {
             `[ReplicateTrade] Exécution ACHAT pour ${target.alias} sur ${effectiveTrade.marketQuestion} (${allocatedSizeUsdc.toFixed(2)} USDC)`
         );
 
+        const maxNegativeSlippagePercent = resolveEffectiveMaxNegativeSlippagePercent(
+            config as RiskConfigWithSlippageGuard,
+            target as TargetWithSlippageGuard
+        );
         let executedRaw: ExecutedTrade;
         try {
             executedRaw = await targetExecutor.executeBuy(effectiveTrade, allocatedSizeUsdc, {
                 maxSlippagePercent: rules.maxSlippagePercent,
+                maxNegativeSlippagePercent,
                 targetPrice: effectiveTrade.price,
                 orderType: "FAK",
                 ...(currentPrice !== null ? { currentMarketPrice: currentPrice } : {}),
@@ -649,9 +660,7 @@ export class ReplicateTradeUseCase {
         notifications?: TargetNotificationConfig
     ): Promise<void> {
         const now = Date.now();
-        const rejectionCategory = reason.startsWith("HORIZON_TROP_LOINTAIN")
-            ? "RISK_LIMITS"
-            : classifyRejectionCategory(reason);
+        const rejectionCategory = resolveBotRejectionCategory(reason, classifyRejectionCategory);
         const rejectedTradeId = `rej_${now}_${Math.random().toString(36).substring(2, 7)}`;
 
         const matchedPrefix = this.throttledRejectionPrefixes.find((prefix) =>

@@ -4,9 +4,11 @@ import {
     type DetectedTrade,
     type ExecutedTrade,
     type OpenPosition,
+    type RiskConfig,
     type TargetTrader,
 } from "@lotso-trading/shared";
 import { OrderPostStatus } from "@polymarket/client";
+import { EvaluateTradeUseCase } from "../src/application/use-cases/evaluate-trade.use-case.ts";
 import { ReplicateTradeUseCase } from "../src/application/use-cases/replicate-trade.use-case.ts";
 import { SettlePositionsUseCase } from "../src/application/use-cases/settle-positions.use-case.ts";
 import { mapWithConcurrency } from "../src/common/async-pool.ts";
@@ -17,6 +19,11 @@ import {
     resolveEffectiveMaxResolutionDays,
 } from "../src/common/market-horizon.ts";
 import { polygonChain } from "../src/common/polygon-chain.ts";
+import {
+    DEFAULT_MAX_NEGATIVE_SLIPPAGE_PERCENT,
+    evaluateBuyNegativeSlippage,
+    resolveEffectiveMaxNegativeSlippagePercent,
+} from "../src/common/slippage-guard.ts";
 import type { IApiClientPort } from "../src/domain/ports/api-client.port.ts";
 import type { ExecutionOptions, IExecutorPort } from "../src/domain/ports/executor.port.ts";
 import type { INotifierPort } from "../src/domain/ports/notifier.port.ts";
@@ -827,4 +834,141 @@ Deno.test("ReplicateTradeUseCase - résout endDate manquant, rejette HORIZON_TRO
     } finally {
         globalThis.fetch = origFetch;
     }
+});
+
+Deno.test("SlippageGuard - EvaluateTradeUseCase bloque le slippage négatif excessif sur BUY mais tolère une légère amélioration et les SELL plus hauts", () => {
+    assertEquals(
+        resolveEffectiveMaxNegativeSlippagePercent(DEFAULT_RISK_CONFIG),
+        DEFAULT_MAX_NEGATIVE_SLIPPAGE_PERCENT
+    );
+    assertEquals(
+        resolveEffectiveMaxNegativeSlippagePercent(
+            { ...DEFAULT_RISK_CONFIG, maxNegativeSlippagePercent: 4 } as RiskConfig & {
+                maxNegativeSlippagePercent: number;
+            },
+            { maxNegativeSlippagePercent: 8 } as Partial<TargetTrader> & {
+                maxNegativeSlippagePercent: number;
+            }
+        ),
+        8
+    );
+
+    const evaluator = new EvaluateTradeUseCase();
+    const cfg = {
+        ...DEFAULT_RISK_CONFIG,
+        maxSlippagePercent: 3.0,
+        minPrice: 0.05,
+        maxPrice: 0.95,
+    };
+
+    const buyTrade = makeTrade({ id: "neg-buy-1", side: "BUY", price: 0.5 });
+
+    // Légère amélioration (-4% >= -5%) -> acceptée
+    const mildDrop = evaluator.evaluate(buyTrade, 0.48, cfg);
+    assertEquals(mildDrop.isValid, true);
+
+    // Chute exacte à -5% -> tolérée (borne incluse)
+    const exactBoundary = evaluator.evaluate(buyTrade, 0.475, cfg);
+    assertEquals(exactBoundary.isValid, true);
+
+    // Chute brutale (-10% < -5%) -> rejetée (falling knife)
+    const crashDrop = evaluator.evaluate(buyTrade, 0.45, cfg);
+    assertEquals(crashDrop.isValid, false);
+    if (!crashDrop.isValid) {
+        assertEquals(crashDrop.reason.startsWith("SLIPPAGE_EXCESSIF_NEGATIF"), true);
+    }
+
+    // Surcharge baleine plus stricte (2%) -> -4% rejeté
+    const strictWhale = { ...makeTarget(), maxNegativeSlippagePercent: 2 } as TargetTrader;
+    const whaleStrictReject = evaluator.evaluate(buyTrade, 0.48, cfg, strictWhale);
+    assertEquals(whaleStrictReject.isValid, false);
+
+    // SELL avec bid plus élevé que la baleine (0.50 -> 0.70) : gain favorable au vendeur, jamais bloqué
+    const sellTrade = makeTrade({ id: "neg-sell-1", side: "SELL", price: 0.5 });
+    const higherBidSell = evaluator.evaluate(sellTrade, 0.7, cfg);
+    assertEquals(higherBidSell.isValid, true);
+
+    // Helper unitaire direct avec >=100 désactivant la borne basse
+    assertEquals(evaluateBuyNegativeSlippage(0.1, 0.5, 100).isValid, true);
+});
+
+Deno.test("SlippageGuard - DryRunExecutorAdapter et ReplicateTradeUseCase rejettent en catégorie SLIPPAGE si slippage négatif excessif", async () => {
+    const dryExecutor = new DryRunExecutorAdapter("https://clob.polymarket.com", 1000);
+    await assertRejects(
+        () =>
+            dryExecutor.executeBuy(makeTrade({ price: 0.5 }), 10, {
+                currentMarketPrice: 0.4, // -20% < -5%
+                targetPrice: 0.5,
+                maxSlippagePercent: 3,
+                maxNegativeSlippagePercent: 5,
+            }),
+        Error,
+        "CLOB_REJECTION"
+    );
+
+    const mildDry = await dryExecutor.executeBuy(makeTrade({ price: 0.5 }), 10, {
+        currentMarketPrice: 0.48, // -4% >= -5%
+        targetPrice: 0.5,
+        maxSlippagePercent: 3,
+        maxNegativeSlippagePercent: 5,
+    });
+    assertEquals(mildDry.status, "FILLED");
+
+    const recordedTrades: ExecutedTrade[] = [];
+    let buyCalled = 0;
+    const apiClient: IApiClientPort = {
+        getActiveTargets: () => Promise.resolve([]),
+        getBotConfig: () =>
+            Promise.resolve({
+                ...DEFAULT_RISK_CONFIG,
+                isBotRunning: true,
+                dryRun: true,
+                simulatedBalanceUsdc: 500,
+                maxCapPerTradeUsdc: 10,
+                maxExposurePerMarketUsdc: 10,
+                maxSlippagePercent: 3,
+                minPrice: 0.05,
+                maxPrice: 0.95,
+            }),
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: () => Promise.resolve([]),
+        getMetrics: () =>
+            Promise.resolve({
+                realizedPnlUsdc: 0,
+                dailyRealizedPnlUsdc: 0,
+                peakRealizedPnlUsdc: 0,
+            }),
+        hasExecutedTrade: () => Promise.resolve(false),
+        recordTrade: (t) => {
+            recordedTrades.push(t);
+            return Promise.resolve(t);
+        },
+        recordWhaleTrade: () => Promise.resolve(null),
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+    const executor: IExecutorPort = {
+        executeBuy: () => {
+            buyCalled++;
+            return Promise.reject(new Error("ne devrait pas être appelé"));
+        },
+        executeSell: () => Promise.reject(new Error("unused")),
+        getAvailableBalanceUsdc: () => Promise.resolve(500),
+        getCurrentBestPrice: () => Promise.resolve(0.42), // -16% vs 0.50
+    };
+    const notifier: INotifierPort = {
+        sendBuyAlert: () => Promise.resolve(),
+        sendSellAlert: () => Promise.resolve(),
+        sendRejectionAlert: () => Promise.resolve(),
+        sendErrorAlert: () => Promise.resolve(),
+    };
+
+    const useCase = new ReplicateTradeUseCase(apiClient, executor, notifier);
+    await useCase.execute(makeTrade({ id: "dt-neg-knife", price: 0.5 }), makeTarget());
+
+    assertEquals(buyCalled, 0);
+    assertEquals(recordedTrades.length, 1);
+    assertEquals(recordedTrades[0]?.status, "REJECTED");
+    assertEquals(recordedTrades[0]?.rejectionCategory, "SLIPPAGE");
+    assertEquals(recordedTrades[0]?.rejectionReason?.startsWith("SLIPPAGE_EXCESSIF_NEGATIF"), true);
 });

@@ -2,6 +2,7 @@ import type { DetectedTrade, ExecutedTrade, OpenPosition } from "@lotso-trading/
 
 export interface ExecutionOptions {
     maxSlippagePercent?: number;
+    maxNegativeSlippagePercent?: number;
     targetPrice?: number;
     orderType?: "FAK" | "FOK";
     currentMarketPrice?: number;
