@@ -1,3 +1,21 @@
+## [1.3.0](https://github.com/Lotso-trading/bot/compare/v1.2.0...v1.3.0) (2026-12-20)
+
+### ✨ Features
+
+* **horizon:** implement market resolution horizon checks and caching ([f739293](https://github.com/Lotso-trading/bot/commit/f739293024bbd406c34e58038a1b27d5dbc21886))
+* **orderbook:** enhance slippage handling with order book integration ([4527d9b](https://github.com/Lotso-trading/bot/commit/4527d9bbfa9a3a082420a8cb90d90c9795b8136b))
+* **slippage:** implement negative slippage guard and evaluation logic ([d8cb1c7](https://github.com/Lotso-trading/bot/commit/d8cb1c76df03d25eb59113c9fc5f79d1a3d59706))
+* **sync:** implement SyncWhaleSnapshotsUseCase for whale snapshot synchronization ([fa277d7](https://github.com/Lotso-trading/bot/commit/fa277d7673fca7421082089cd7852a3571a02a03))
+
+### ♻️ Code Refactoring
+
+* **docker:** optimize Deno run command memory settings ([2f1f53b](https://github.com/Lotso-trading/bot/commit/2f1f53b9102e9573dbf9824014948f65e3e0a8e4))
+
+### 📦 Dependencies
+
+* **deps:** update @polymarket/client, viem, and ws dependencies ([6bc2bdd](https://github.com/Lotso-trading/bot/commit/6bc2bdd48e10dcf936d5269e27aef81ef3282641))
+* **deps:** update biome schema version to 2.6.11 ([f149e21](https://github.com/Lotso-trading/bot/commit/f149e21b7b410b18e5cab75d5a9773e6abd3e9cd))
+
 ## [1.2.0](https://github.com/Lotso-trading/bot/compare/v1.1.0...v1.2.0) (2026-12-11)
 
 ### ✨ Features
