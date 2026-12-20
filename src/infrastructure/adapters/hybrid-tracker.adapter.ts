@@ -14,9 +14,9 @@ export class HybridTrackerAdapter implements ITrackerPort {
 
     async start(targets: TargetTrader[], onTrade: OnTradeCallback): Promise<void> {
         const safeCallback: OnTradeCallback = async (trade: DetectedTrade) => {
-            // Clé unique par fill (préserve plusieurs legs/outcomes distincts dans une même tx)
+            // Clé unique par cible et par fill (préserve plusieurs baleines ou legs distincts dans une même tx)
             const dedupKey = trade.transactionHash
-                ? `${trade.transactionHash.toLowerCase()}:${(trade.assetAddress || trade.conditionId).toLowerCase()}:${trade.side}:${trade.sizeShares}:${trade.price}`
+                ? `${trade.targetAddress.toLowerCase()}:${trade.transactionHash.toLowerCase()}:${(trade.assetAddress || trade.conditionId).toLowerCase()}:${trade.side}:${trade.sizeShares}:${trade.price}`
                 : trade.id;
             if (this.deduplicator.isDuplicate(dedupKey)) {
                 return;

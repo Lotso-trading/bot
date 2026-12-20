@@ -1,54 +1,50 @@
 import {
+    type BotMetricsSnapshot,
     classifyRejectionCategory,
     computeBotBudgetBreakdown,
     DEFAULT_RISK_CONFIG,
     type DetectedTrade,
     type ExecutedTrade,
     estimateIntendedOrderUsdc,
+    evaluateResolutionHorizon,
+    filterActiveExposurePositions,
     type OpenPosition,
     type RejectionCategory,
     type RiskConfig,
     resolveEffectiveTargetRules,
     simulateOrderDecision,
+    type TargetCircuitBreakerModeState,
     type TargetNotificationConfig,
     type TargetTrader,
     type WhaleTradeBotAction,
     type WhaleTradeRecord,
 } from "@lotso-trading/shared";
-import {
-    MarketHorizonResolver,
-    type RiskConfigWithHorizon,
-    resolveEffectiveMaxResolutionDays,
-    type TargetWithHorizon,
-} from "../../common/market-horizon.ts";
+import { KeyedLocks } from "../../common/keyed-lock.ts";
+import { MarketHorizonResolver } from "../../common/market-horizon.ts";
 import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
 import {
     evaluateOrderBookSpread,
     floorPriceToTick,
+    getOrderBookSpreadPoints,
     MIN_POLYMARKET_ORDER_USDC,
     type OrderBookSnapshot,
+    roundPriceToTick,
     walkOrderBookForBuy,
     walkOrderBookForSell,
 } from "../../common/orderbook-slippage.ts";
-import {
-    type RiskConfigWithSlippageGuard,
-    resolveBotRejectionCategory,
-    resolveEffectiveMaxNegativeSlippagePercent,
-    type TargetWithSlippageGuard,
-} from "../../common/slippage-guard.ts";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
-import type { IExecutorPort } from "../../domain/ports/executor.port.ts";
+import type { BuyExecutionResult, IExecutorPort } from "../../domain/ports/executor.port.ts";
 import type { INotifierPort } from "../../domain/ports/notifier.port.ts";
+import { MakerOrderTracker } from "../services/maker-order-tracker.ts";
 import { EvaluateTradeUseCase } from "./evaluate-trade.use-case.ts";
 import { HandleExitUseCase } from "./handle-exit.use-case.ts";
 
-interface MetricsSnapshot {
-    realizedPnlUsdc: number;
-    dailyRealizedPnlUsdc?: number;
-    peakRealizedPnlUsdc?: number;
-    availableCashUsdc?: number;
-    initialCapitalUsdc?: number;
-    totalSettledPayoutUsdc?: number;
+interface InFlightReservation {
+    readonly id: string;
+    readonly isDryRun: boolean;
+    readonly conditionId: string;
+    readonly targetAddress: string;
+    cashUsdc: number;
 }
 
 export class ReplicateTradeUseCase {
@@ -56,7 +52,14 @@ export class ReplicateTradeUseCase {
     private readonly handleExit = new HandleExitUseCase();
     private readonly lastBuyTimestampByTargetCondition: Map<string, number> = new Map();
     private readonly lastRejectionPersistedAt: Map<string, number> = new Map();
-    private readonly inFlightBuyByCondition: Map<string, Promise<unknown>> = new Map();
+    private readonly inFlightReservations: Map<string, InFlightReservation> = new Map();
+    private readonly localCircuitBreakerByTargetMode: Map<string, TargetCircuitBreakerModeState> =
+        new Map();
+    private readonly allocationLocks = new KeyedLocks();
+    private readonly conditionLocks: KeyedLocks;
+    private readonly makerOrderTracker: MakerOrderTracker;
+    private fillCommitVersionLive = 0;
+    private fillCommitVersionDryRun = 0;
     private readonly rejectionThrottleMs = 5 * 60 * 1000;
     private readonly throttledRejectionPrefixes = [
         "SOLDE_INSUFFISANT",
@@ -65,14 +68,15 @@ export class ReplicateTradeUseCase {
         "EXPOSITION_MAX_BALEINE_ATTEINTE",
         "EXPOSITION_MAX_MARCHE_ATTEINTE",
         "HORIZON_TROP_LOINTAIN",
+        "SIGNAL_TROP_ANCIEN",
         "SPREAD_EXCESSIF",
+        "SPREAD_TROP_LARGE",
         "LIQUIDITE_INSUFFISANTE_SOUS_SLIPPAGE",
+        "LIQUIDITE_CARNET_INSUFFISANTE",
     ];
     private maxObservedCooldownMs = 0;
     private lastKnownEffectiveBalanceLive: number | undefined;
     private lastKnownEffectiveBalanceDryRun: number | undefined;
-    // ponytail: in-process promise chain lock for BUY; sufficient for single-process bot
-    private buyQueue: Promise<unknown> = Promise.resolve();
     private liveExecutor: IExecutorPort;
     private dryRunExecutor: IExecutorPort;
     private readonly horizonResolver: MarketHorizonResolver;
@@ -86,6 +90,8 @@ export class ReplicateTradeUseCase {
             clobApiUrl?: string;
             gammaApiUrl?: string;
             horizonResolver?: MarketHorizonResolver;
+            conditionLocks?: KeyedLocks;
+            makerOrderTracker?: MakerOrderTracker;
         }
     ) {
         this.liveExecutor = liveExecutor;
@@ -93,6 +99,8 @@ export class ReplicateTradeUseCase {
         this.horizonResolver =
             options?.horizonResolver ??
             new MarketHorizonResolver(options?.clobApiUrl, options?.gammaApiUrl);
+        this.conditionLocks = options?.conditionLocks ?? new KeyedLocks();
+        this.makerOrderTracker = options?.makerOrderTracker ?? new MakerOrderTracker();
     }
 
     setClobApiUrl(clobApiUrl: string): void {
@@ -112,17 +120,82 @@ export class ReplicateTradeUseCase {
         return `${targetAddress.toLowerCase()}:${conditionId}`;
     }
 
-    private serializeBuy<T>(conditionId: string, task: () => Promise<T>): Promise<T> {
-        const run = this.buyQueue.then(task, task);
-        const settled = run.catch(() => {});
-        this.buyQueue = settled;
-        this.inFlightBuyByCondition.set(conditionId, settled);
-        settled.finally(() => {
-            if (this.inFlightBuyByCondition.get(conditionId) === settled) {
-                this.inFlightBuyByCondition.delete(conditionId);
-            }
-        });
-        return run;
+    getMakerOrderTracker(): MakerOrderTracker {
+        return this.makerOrderTracker;
+    }
+
+    getConditionLocks(): KeyedLocks {
+        return this.conditionLocks;
+    }
+
+    private getTargetModeKey(targetAddress: string, isDryRun: boolean): string {
+        return `${targetAddress.toLowerCase()}:${isDryRun ? "dry" : "live"}`;
+    }
+
+    private getFillCommitVersion(isDryRun: boolean): number {
+        return isDryRun ? this.fillCommitVersionDryRun : this.fillCommitVersionLive;
+    }
+
+    private bumpFillCommitVersion(isDryRun: boolean): void {
+        if (isDryRun) {
+            this.fillCommitVersionDryRun++;
+        } else {
+            this.fillCommitVersionLive++;
+        }
+    }
+
+    private resolveTargetCircuitBreakerMode(
+        target: TargetTrader,
+        isDryRun: boolean
+    ): TargetCircuitBreakerModeState | undefined {
+        const fromTarget = isDryRun ? target.circuitBreaker?.dryRun : target.circuitBreaker?.live;
+        const fromLocal = this.localCircuitBreakerByTargetMode.get(
+            this.getTargetModeKey(target.address, isDryRun)
+        );
+        if (!fromLocal) return fromTarget;
+        if (!fromTarget) return fromLocal;
+        return (fromLocal.lastFailureAt ?? 0) >= (fromTarget.lastFailureAt ?? 0)
+            ? fromLocal
+            : fromTarget;
+    }
+
+    private getCombinedReservations(isDryRun: boolean): {
+        reservedCashUsdc: number;
+        reservedMarketExposure: Map<string, number>;
+        reservedTargetExposure: Map<string, number>;
+        reservedConditionIds: Set<string>;
+    } {
+        const makerSnapshot = this.makerOrderTracker.getReservedMetrics(isDryRun);
+        let reservedCashUsdc = makerSnapshot.reservedCashUsdc;
+        const reservedMarketExposure = new Map<string, number>(
+            makerSnapshot.reservedMarketExposure
+        );
+        const reservedTargetExposure = new Map<string, number>(
+            makerSnapshot.reservedTargetExposure
+        );
+        const reservedConditionIds = new Set<string>(makerSnapshot.reservedConditionIds);
+
+        for (const res of this.inFlightReservations.values()) {
+            if (res.isDryRun !== isDryRun) continue;
+            reservedCashUsdc += res.cashUsdc;
+            reservedConditionIds.add(res.conditionId);
+            reservedMarketExposure.set(
+                res.conditionId,
+                (reservedMarketExposure.get(res.conditionId) ?? 0) + res.cashUsdc
+            );
+            const tAddr = res.targetAddress.toLowerCase();
+            reservedTargetExposure.set(
+                tAddr,
+                (reservedTargetExposure.get(tAddr) ?? 0) + res.cashUsdc
+            );
+        }
+
+        return {
+            reservedCashUsdc: Math.round(reservedCashUsdc * 100) / 100,
+            reservedMarketExposure,
+            reservedTargetExposure,
+            reservedConditionIds,
+        };
     }
 
     private dispatchNotification(task: () => Promise<void>): void {
@@ -143,147 +216,157 @@ export class ReplicateTradeUseCase {
     }
 
     async execute(trade: DetectedTrade, target: TargetTrader): Promise<ExecutedTrade | null> {
-        // --- BRANCHE ACHAT (BUY) ---
-        if (trade.side === "BUY") {
-            return await this.serializeBuy(trade.conditionId, () =>
-                this.executeBuyOrder(trade, target)
-            );
-        }
+        return await this.conditionLocks.withLock(trade.conditionId, async () => {
+            // --- BRANCHE ACHAT (BUY) ---
+            if (trade.side === "BUY") {
+                return await this.executeBuyOrder(trade, target);
+            }
 
-        // Si un BUY sur le même marché est en cours dans buyQueue, attendre sa persistance avant la vente
-        const pendingSameConditionBuy = this.inFlightBuyByCondition.get(trade.conditionId);
-        if (pendingSameConditionBuy) {
-            await pendingSameConditionBuy;
-        }
+            const config = await this.apiClient.getBotConfig();
+            const effectiveRules = resolveEffectiveTargetRules(config, target);
+            const isTargetDryRun = effectiveRules.isSimulationMode;
 
-        const config = await this.apiClient.getBotConfig();
-        const effectiveRules = resolveEffectiveTargetRules(config, target);
-        const isTargetDryRun = effectiveRules.isSimulationMode;
-
-        if (!config.isBotRunning) {
-            console.log(`[ReplicateTrade] Bot en pause, trade ignoré pour ${target.alias}`);
-            await this.recordWhaleSignal(trade, target, {
-                isDryRun: isTargetDryRun,
-                botAction: "PAUSED",
-                rejectionReason:
-                    "BOT_EN_PAUSE (La copie automatique est actuellement mise en pause)",
-                rejectionCategory: "COOLDOWN_PRICE",
-            });
-            return null;
-        }
-
-        // --- BRANCHE VENTE (SELL) ---
-        if (trade.side === "SELL") {
-            if (!effectiveRules.copySellOrders) {
+            if (!config.isBotRunning && config.allowExitsWhilePaused === false) {
                 console.log(
-                    `[ReplicateTrade] Copie des ventes désactivée pour ${target.alias}, trade ignoré`
+                    `[ReplicateTrade] Bot en pause (sorties bloquées), vente ignorée pour ${target.alias}`
                 );
                 await this.recordWhaleSignal(trade, target, {
                     isDryRun: isTargetDryRun,
-                    botAction: "SKIPPED_SELL",
-                    rejectionReason: "COPIE_VENTES_DESACTIVEE",
+                    botAction: "PAUSED",
+                    rejectionReason: "BOT_EN_PAUSE (Les sorties pendant la pause sont désactivées)",
+                    rejectionCategory: "COOLDOWN_PRICE",
                 });
                 return null;
             }
 
-            const position = await this.apiClient.getOpenPosition(
-                trade.conditionId,
-                isTargetDryRun
-            );
-            const exitDecision = this.handleExit.decide(trade, position, config, target);
+            // --- BRANCHE VENTE (SELL) ---
+            if (trade.side === "SELL") {
+                if (!effectiveRules.copySellOrders) {
+                    console.log(
+                        `[ReplicateTrade] Copie des ventes désactivée pour ${target.alias}, trade ignoré`
+                    );
+                    await this.recordWhaleSignal(trade, target, {
+                        isDryRun: isTargetDryRun,
+                        botAction: "SKIPPED_SELL",
+                        rejectionReason: "COPIE_VENTES_DESACTIVEE",
+                    });
+                    return null;
+                }
 
-            if (!exitDecision.shouldExit) {
-                console.log(
-                    `[ReplicateTrade] Vente ignorée pour ${target.alias} : ${exitDecision.reason}`
+                const position = await this.apiClient.getOpenPosition(
+                    trade.conditionId,
+                    isTargetDryRun,
+                    {
+                        assetAddress: trade.assetAddress,
+                        targetAddress: target.address,
+                    }
                 );
-                await this.recordWhaleSignal(trade, target, {
-                    isDryRun: isTargetDryRun,
-                    botAction: "SKIPPED_SELL",
-                    rejectionReason: exitDecision.reason,
-                });
-                return null;
-            }
+                const exitDecision = this.handleExit.decide(trade, position, config, target);
 
-            const targetExecutor = this.getExecutorForTarget(isTargetDryRun);
-            const sellPriceTokenId = exitDecision.position.assetAddress || trade.conditionId;
-            const sellOrderBook: OrderBookSnapshot | null = targetExecutor.getOrderBookSnapshot
-                ? await targetExecutor.getOrderBookSnapshot(sellPriceTokenId)
-                : null;
-            const bestBidFromBook = sellOrderBook?.bids[0]?.price ?? null;
-            const currentPrice =
-                bestBidFromBook ??
-                (await targetExecutor.getCurrentBestPrice(sellPriceTokenId, "SELL")) ??
-                trade.price;
+                if (!exitDecision.shouldExit) {
+                    console.log(
+                        `[ReplicateTrade] Vente ignorée pour ${target.alias} : ${exitDecision.reason}`
+                    );
+                    await this.recordWhaleSignal(trade, target, {
+                        isDryRun: isTargetDryRun,
+                        botAction: "SKIPPED_SELL",
+                        rejectionReason: exitDecision.reason,
+                    });
+                    return null;
+                }
 
-            if (sellOrderBook && sellOrderBook.bids.length > 0) {
-                const minSellPrice = currentPrice * (1 - effectiveRules.maxSlippagePercent / 100);
-                const sellWalk = walkOrderBookForSell(
-                    sellOrderBook,
+                const targetExecutor = this.getExecutorForTarget(isTargetDryRun);
+                const sellPriceTokenId = exitDecision.position.assetAddress || trade.conditionId;
+                const sellOrderBook: OrderBookSnapshot | null = targetExecutor.getOrderBookSnapshot
+                    ? await targetExecutor.getOrderBookSnapshot(sellPriceTokenId)
+                    : null;
+                const bestBidFromBook = sellOrderBook?.bids[0]?.price ?? null;
+                const currentPrice =
+                    bestBidFromBook ??
+                    (await targetExecutor.getCurrentBestPrice(sellPriceTokenId, "SELL")) ??
+                    trade.price;
+
+                if (sellOrderBook && sellOrderBook.bids.length > 0) {
+                    const minSellPrice =
+                        currentPrice * (1 - effectiveRules.maxSlippagePercent / 100);
+                    const sellWalk = walkOrderBookForSell(
+                        sellOrderBook,
+                        exitDecision.sharesToSell,
+                        minSellPrice
+                    );
+                    if (sellWalk.isPartial) {
+                        console.warn(
+                            `[ReplicateTrade] Carnet fin sur VENTE ${target.alias} : ${sellWalk.fillableShares.toFixed(2)} / ${exitDecision.sharesToSell.toFixed(2)} parts disponibles au-dessus de ${minSellPrice.toFixed(4)} (FAK partiel)`
+                        );
+                    }
+                }
+
+                console.log(
+                    `[ReplicateTrade] Exécution VENTE pour ${target.alias} (${exitDecision.sharesToSell} parts vendues)`
+                );
+
+                const executedRaw = await targetExecutor.executeSell(
+                    exitDecision.position,
                     exitDecision.sharesToSell,
-                    minSellPrice
+                    currentPrice,
+                    target.address,
+                    {
+                        maxSlippagePercent: effectiveRules.maxSlippagePercent,
+                        targetPrice: currentPrice,
+                        // FAK (Fill-And-Kill) : toutes les sorties restent immédiates pour sécuriser la liquidité.
+                        orderType: "FAK",
+                        exitReason: "WHALE_SELL",
+                        ...(sellOrderBook?.tickSize !== undefined
+                            ? { tickSize: sellOrderBook.tickSize }
+                            : {}),
+                        ...(sellOrderBook ? { orderBookSnapshot: sellOrderBook } : {}),
+                    }
                 );
-                if (sellWalk.isPartial) {
-                    console.warn(
-                        `[ReplicateTrade] Carnet fin sur VENTE ${target.alias} : ${sellWalk.fillableShares.toFixed(2)} / ${exitDecision.sharesToSell.toFixed(2)} parts disponibles au-dessus de ${minSellPrice.toFixed(4)} (FAK partiel)`
+                const executed: ExecutedTrade = {
+                    ...executedRaw,
+                    exitReason: executedRaw.exitReason ?? "WHALE_SELL",
+                    isDryRun: isTargetDryRun,
+                    whaleShares: executedRaw.whaleShares ?? trade.sizeShares,
+                    whaleSizeUsdc: executedRaw.whaleSizeUsdc ?? trade.sizeUsdc,
+                };
+
+                await Promise.all([
+                    this.apiClient.recordTrade(executed),
+                    this.recordWhaleSignal(trade, target, {
+                        isDryRun: executed.isDryRun,
+                        botAction: "REPLICATED",
+                        botTradeId: executed.id,
+                        botCostUsdc: executed.costUsdc,
+                        botShares: executed.shares,
+                        botExecutedPrice: executed.executedPrice,
+                    }),
+                ]);
+                this.apiClient
+                    .recordTargetSuccess?.(target.address, { isDryRun: isTargetDryRun })
+                    .then(() => {
+                        this.localCircuitBreakerByTargetMode.delete(
+                            this.getTargetModeKey(target.address, isTargetDryRun)
+                        );
+                    })
+                    .catch(() => null);
+                if (
+                    effectiveRules.notifications.discordEnabled &&
+                    effectiveRules.notifications.notifyOnSell
+                ) {
+                    this.dispatchNotification(() =>
+                        this.notifier.sendSellAlert(
+                            executed,
+                            target,
+                            exitDecision.position,
+                            effectiveRules.notifications.discordWebhookUrl ?? undefined
+                        )
                     );
                 }
+                return executed;
             }
 
-            console.log(
-                `[ReplicateTrade] Exécution VENTE pour ${target.alias} (${exitDecision.sharesToSell} parts vendues)`
-            );
-
-            const executedRaw = await targetExecutor.executeSell(
-                exitDecision.position,
-                exitDecision.sharesToSell,
-                currentPrice,
-                target.address,
-                {
-                    maxSlippagePercent: effectiveRules.maxSlippagePercent,
-                    targetPrice: currentPrice,
-                    // FAK (Fill-And-Kill) : préférable à FOK en copy-trading pour sortir immédiatement sur carnet fin sans tout annuler.
-                    orderType: "FAK",
-                    ...(sellOrderBook?.tickSize !== undefined
-                        ? { tickSize: sellOrderBook.tickSize }
-                        : {}),
-                    ...(sellOrderBook ? { orderBookSnapshot: sellOrderBook } : {}),
-                }
-            );
-            const executed: ExecutedTrade = {
-                ...executedRaw,
-                isDryRun: isTargetDryRun,
-                whaleShares: executedRaw.whaleShares ?? trade.sizeShares,
-                whaleSizeUsdc: executedRaw.whaleSizeUsdc ?? trade.sizeUsdc,
-            };
-
-            await Promise.all([
-                this.apiClient.recordTrade(executed),
-                this.recordWhaleSignal(trade, target, {
-                    isDryRun: executed.isDryRun,
-                    botAction: "REPLICATED",
-                    botTradeId: executed.id,
-                    botCostUsdc: executed.costUsdc,
-                    botShares: executed.shares,
-                    botExecutedPrice: executed.executedPrice,
-                }),
-            ]);
-            if (
-                effectiveRules.notifications.discordEnabled &&
-                effectiveRules.notifications.notifyOnSell
-            ) {
-                this.dispatchNotification(() =>
-                    this.notifier.sendSellAlert(
-                        executed,
-                        target,
-                        exitDecision.position,
-                        effectiveRules.notifications.discordWebhookUrl ?? undefined
-                    )
-                );
-            }
-            return executed;
-        }
-
-        return null;
+            return null;
+        });
     }
 
     private async executeBuyOrder(
@@ -353,116 +436,63 @@ export class ReplicateTradeUseCase {
             return null;
         }
 
-        const [allPositions, rawWalletBalance, metrics] = await Promise.all([
+        // Circuit breaker par baleine (isolé par mode LIVE vs DRY_RUN)
+        const cbState = this.resolveTargetCircuitBreakerMode(target, isTargetDryRun);
+        if (
+            rules.maxConsecutiveTargetFailures > 0 &&
+            cbState?.pausedUntil &&
+            cbState.pausedUntil > Date.now()
+        ) {
+            const cbReason = `CIRCUIT_BREAKER_BALEINE (Baleine en pause jusqu'à ${new Date(
+                cbState.pausedUntil
+            ).toISOString()} : ${cbState.lastFailureReason ?? "erreurs consécutives"})`;
+            await this.handleRejection(
+                trade,
+                target,
+                cbReason,
+                isTargetDryRun,
+                undefined,
+                rules.notifications
+            );
+            return null;
+        }
+
+        const priceTokenId = trade.assetAddress || trade.conditionId;
+        // 1. Préchargement parallèle (carnet CLOB + anti-doublon + échéance + lectures d'allocation)
+        // lancé immédiatement après preValidate et circuit breaker pour masquer les RTT réseau.
+        let orderBookPromise: Promise<OrderBookSnapshot | null>;
+        if (targetExecutor.getOrderBookSnapshot) {
+            try {
+                orderBookPromise = targetExecutor
+                    .getOrderBookSnapshot(priceTokenId)
+                    .catch(() => null);
+            } catch {
+                orderBookPromise = Promise.resolve(null);
+            }
+        } else {
+            orderBookPromise = Promise.resolve(null);
+        }
+
+        const fetchVersionBeforeReads = this.getFillCommitVersion(isTargetDryRun);
+        const [
+            alreadyExecuted,
+            resolvedEndDate,
+            prefetchedPositions,
+            prefetchedBalance,
+            prefetchedMetrics,
+        ] = await Promise.all([
+            !isTargetDryRun && this.apiClient.hasExecutedTrade
+                ? this.apiClient.hasExecutedTrade(trade.id, trade.transactionHash, {
+                      targetAddress: target.address,
+                      assetAddress: trade.assetAddress,
+                  })
+                : Promise.resolve(false),
+            !trade.endDate && rules.maxResolutionDays > 0
+                ? this.horizonResolver.resolveEndDate(trade.conditionId)
+                : Promise.resolve(trade.endDate),
             this.apiClient.getAllOpenPositions(isTargetDryRun),
             targetExecutor.getAvailableBalanceUsdc(),
             this.apiClient.getMetrics?.(isTargetDryRun) ?? Promise.resolve(null),
-        ]);
-
-        const minReserve = config.minCashReserveUsdc ?? 5.0;
-        const {
-            effectiveBalance,
-            isAllocatedLimitHit,
-            maxBotBudget,
-            botRemainingCash,
-            sanctuarizedProfit,
-        } = this.computeEffectiveBalanceFromMetrics(
-            rawWalletBalance,
-            config,
-            allPositions,
-            metrics,
-            isTargetDryRun
-        );
-        if (isTargetDryRun) {
-            this.lastKnownEffectiveBalanceDryRun = effectiveBalance;
-        } else {
-            this.lastKnownEffectiveBalanceLive = effectiveBalance;
-        }
-
-        const buildIntendedSnapshot = (intendedPrice = trade.price) => ({
-            ...estimateIntendedOrderUsdc({
-                config,
-                target,
-                effectiveBalanceUsdc: effectiveBalance,
-                referenceCapitalUsdc: maxBotBudget > 0 ? maxBotBudget : metrics?.initialCapitalUsdc,
-                whaleTradeUsdc: trade.sizeUsdc,
-                intendedPrice,
-            }),
-            intendedPrice,
-        });
-
-        if (effectiveBalance <= minReserve) {
-            const isSanctuarizedBudgetHit = isAllocatedLimitHit && botRemainingCash <= minReserve;
-            const reason = isSanctuarizedBudgetHit
-                ? `SOLDE_INSUFFISANT : Capital alloué au bot atteint (Utilisable: ${botRemainingCash.toFixed(2)} USDC <= Réserve: ${minReserve.toFixed(2)} USDC, Protégé: ${sanctuarizedProfit.toFixed(2)} USDC, Plafond max: ${maxBotBudget.toFixed(2)} USDC)`
-                : `SOLDE_INSUFFISANT : Portefeuille vide (Cash disponible: ${effectiveBalance.toFixed(2)} USDC <= Réserve min: ${minReserve.toFixed(2)} USDC)`;
-            await this.handleRejection(
-                trade,
-                target,
-                reason,
-                isTargetDryRun,
-                buildIntendedSnapshot(),
-                rules.notifications
-            );
-            return null;
-        }
-
-        const cooldownKey = this.getCooldownKey(target.address, trade.conditionId);
-        const lastBuyTime = this.lastBuyTimestampByTargetCondition.get(cooldownKey) ?? 0;
-        const secondsSinceLastMarketBuy =
-            lastBuyTime > 0 ? (Date.now() - lastBuyTime) / 1000 : null;
-
-        const existingMarketPositions = allPositions.filter(
-            (p) => p.conditionId === trade.conditionId && p.totalShares > 0
-        );
-        const currentMarketExposure = existingMarketPositions.reduce(
-            (sum, p) => sum + (p.totalInvestedUsdc || 0),
-            0
-        );
-        const currentWhaleExposure = allPositions
-            .filter((p) => p.targetAddress.toLowerCase() === target.address.toLowerCase())
-            .reduce((sum, p) => sum + (p.totalInvestedUsdc || 0), 0);
-
-        const simulation = simulateOrderDecision({
-            config,
-            target,
-            effectiveBalanceUsdc: effectiveBalance,
-            whaleTradeUsdc: trade.sizeUsdc,
-            marketPrice: trade.price,
-            currentMarketExposureUsdc: currentMarketExposure,
-            currentTargetExposureUsdc: currentWhaleExposure,
-            openPositionsCount: allPositions.filter((p) => p.totalShares > 0).length,
-            hasExistingPositionOnMarket: existingMarketPositions.length > 0,
-            dailyRealizedPnlUsdc: metrics?.dailyRealizedPnlUsdc ?? 0,
-            secondsSinceLastMarketBuy,
-        });
-
-        if (!simulation.accepted) {
-            const reason = simulation.rejectionReason ?? "ORDRE_REJETE";
-            await this.handleRejection(
-                trade,
-                target,
-                reason,
-                isTargetDryRun,
-                buildIntendedSnapshot(),
-                rules.notifications
-            );
-            return null;
-        }
-
-        const maxResolutionDays = resolveEffectiveMaxResolutionDays(
-            config as RiskConfigWithHorizon,
-            target as TargetWithHorizon
-        );
-        const priceTokenId = trade.assetAddress || trade.conditionId;
-        // 1. Résoudre l'anti-doublon et l'échéance AVANT de lire le carnet afin d'éviter un prix périmé
-        const [alreadyExecuted, resolvedEndDate] = await Promise.all([
-            !isTargetDryRun && this.apiClient.hasExecutedTrade
-                ? this.apiClient.hasExecutedTrade(trade.id, trade.transactionHash)
-                : Promise.resolve(false),
-            !trade.endDate && maxResolutionDays > 0
-                ? this.horizonResolver.resolveEndDate(trade.conditionId)
-                : Promise.resolve(trade.endDate),
         ]);
         const effectiveTrade: DetectedTrade =
             !trade.endDate && resolvedEndDate ? { ...trade, endDate: resolvedEndDate } : trade;
@@ -474,160 +504,525 @@ export class ReplicateTradeUseCase {
             return null;
         }
 
-        // 2. Lecture fraîche du carnet complet (/book) pour VWAP/spread/liquidité ; fallback /price
-        const orderBookSnapshot: OrderBookSnapshot | null = targetExecutor.getOrderBookSnapshot
-            ? await targetExecutor.getOrderBookSnapshot(priceTokenId)
-            : null;
-        const currentPrice =
-            orderBookSnapshot?.asks[0]?.price ??
-            (await targetExecutor.getCurrentBestPrice(priceTokenId, "BUY"));
-        const evaluation = this.evaluateTrade.evaluate(
-            effectiveTrade,
-            currentPrice,
-            config,
-            target
+        if (!trade.endDate && resolvedEndDate && rules.maxResolutionDays > 0) {
+            const resolvedHorizonCheck = evaluateResolutionHorizon(
+                effectiveTrade.endDate,
+                rules.maxResolutionDays
+            );
+            if (!resolvedHorizonCheck.isValid) {
+                await this.handleRejection(
+                    effectiveTrade,
+                    target,
+                    resolvedHorizonCheck.reason,
+                    isTargetDryRun,
+                    undefined,
+                    rules.notifications
+                );
+                return null;
+            }
+        }
+
+        const cooldownKey = this.getCooldownKey(target.address, trade.conditionId);
+        const reservationId = `res_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+        // 2. Micro-verrou par mode d'exécution : calcul synchrone + réservation atomique.
+        // Relecture uniquement si un autre fill a été commité et libéré depuis le préchargement.
+        const allocation = await this.allocationLocks.withLock(
+            isTargetDryRun ? "dry" : "live",
+            async () => {
+                let rawAllPositions = prefetchedPositions;
+                let rawWalletBalance = prefetchedBalance;
+                let metrics = prefetchedMetrics;
+                if (this.getFillCommitVersion(isTargetDryRun) !== fetchVersionBeforeReads) {
+                    [rawAllPositions, rawWalletBalance, metrics] = await Promise.all([
+                        this.apiClient.getAllOpenPositions(isTargetDryRun),
+                        targetExecutor.getAvailableBalanceUsdc(),
+                        this.apiClient.getMetrics?.(isTargetDryRun) ?? Promise.resolve(null),
+                    ]);
+                }
+
+                const combinedReservations = this.getCombinedReservations(isTargetDryRun);
+                const minReserve = config.minCashReserveUsdc ?? 5.0;
+                const {
+                    effectiveBalance,
+                    isAllocatedLimitHit,
+                    maxBotBudget,
+                    botRemainingCash,
+                    sanctuarizedProfit,
+                } = this.computeEffectiveBalanceFromMetrics(
+                    rawWalletBalance,
+                    config,
+                    rawAllPositions,
+                    metrics,
+                    isTargetDryRun,
+                    combinedReservations.reservedCashUsdc
+                );
+
+                if (isTargetDryRun) {
+                    this.lastKnownEffectiveBalanceDryRun = effectiveBalance;
+                } else {
+                    this.lastKnownEffectiveBalanceLive = effectiveBalance;
+                }
+
+                const buildIntendedSnapshot = (intendedPrice = effectiveTrade.price) => ({
+                    ...estimateIntendedOrderUsdc({
+                        config,
+                        target,
+                        effectiveBalanceUsdc: effectiveBalance,
+                        referenceCapitalUsdc:
+                            maxBotBudget > 0 ? maxBotBudget : metrics?.initialCapitalUsdc,
+                        whaleTradeUsdc: effectiveTrade.sizeUsdc,
+                        intendedPrice,
+                    }),
+                    intendedPrice,
+                });
+
+                if (effectiveBalance <= minReserve) {
+                    const isSanctuarizedBudgetHit =
+                        isAllocatedLimitHit && botRemainingCash <= minReserve;
+                    const reason = isSanctuarizedBudgetHit
+                        ? `SOLDE_INSUFFISANT : Capital alloué au bot atteint (Utilisable: ${botRemainingCash.toFixed(2)} USDC <= Réserve: ${minReserve.toFixed(2)} USDC, Protégé: ${sanctuarizedProfit.toFixed(2)} USDC, Plafond max: ${maxBotBudget.toFixed(2)} USDC)`
+                        : `SOLDE_INSUFFISANT : Portefeuille vide (Cash disponible: ${effectiveBalance.toFixed(2)} USDC <= Réserve min: ${minReserve.toFixed(2)} USDC)`;
+                    return {
+                        accepted: false as const,
+                        reason,
+                        intendedSnapshot: buildIntendedSnapshot(),
+                        effectiveBalance,
+                        maxBotBudget,
+                        initialCapitalUsdc: metrics?.initialCapitalUsdc,
+                    };
+                }
+
+                const lastBuyTime = this.lastBuyTimestampByTargetCondition.get(cooldownKey) ?? 0;
+                const secondsSinceLastMarketBuy =
+                    lastBuyTime > 0 ? (Date.now() - lastBuyTime) / 1000 : null;
+
+                // Libération de l'exposition des marchés expirés (#7)
+                const activePositions = filterActiveExposurePositions(
+                    rawAllPositions,
+                    config.expiredPositionReleaseMinutes ?? 60,
+                    Date.now()
+                );
+
+                const normalizedTargetAddr = target.address.toLowerCase();
+                const normalizedAssetAddr = (
+                    effectiveTrade.assetAddress || effectiveTrade.conditionId
+                )
+                    .trim()
+                    .toLowerCase();
+                const existingMarketPositions = activePositions.filter((p) => {
+                    if (p.conditionId !== effectiveTrade.conditionId || p.totalShares <= 0) {
+                        return false;
+                    }
+                    const isSameTarget = p.targetAddress.toLowerCase() === normalizedTargetAddr;
+                    const posAsset = p.assetAddress?.trim().toLowerCase() ?? "";
+                    const isSameAsset =
+                        normalizedAssetAddr.length > 0 && posAsset === normalizedAssetAddr;
+                    return isSameTarget || isSameAsset;
+                });
+
+                const reservedMarket =
+                    combinedReservations.reservedMarketExposure.get(effectiveTrade.conditionId) ??
+                    0;
+                const currentMarketExposure =
+                    existingMarketPositions.reduce(
+                        (sum, p) => sum + (p.totalInvestedUsdc || 0),
+                        0
+                    ) + reservedMarket;
+
+                const reservedTarget =
+                    combinedReservations.reservedTargetExposure.get(normalizedTargetAddr) ?? 0;
+                const currentWhaleExposure =
+                    activePositions
+                        .filter(
+                            (p) =>
+                                p.targetAddress.toLowerCase() === normalizedTargetAddr &&
+                                p.totalShares > 0
+                        )
+                        .reduce((sum, p) => sum + (p.totalInvestedUsdc || 0), 0) + reservedTarget;
+
+                const openCondIds = new Set(
+                    activePositions.filter((p) => p.totalShares > 0).map((p) => p.conditionId)
+                );
+                let extraReservedPositions = 0;
+                for (const condId of combinedReservations.reservedConditionIds) {
+                    if (!openCondIds.has(condId)) {
+                        extraReservedPositions++;
+                    }
+                }
+                const openPositionsCount =
+                    activePositions.filter((p) => p.totalShares > 0).length +
+                    extraReservedPositions;
+
+                const simulation = simulateOrderDecision({
+                    config,
+                    target,
+                    effectiveBalanceUsdc: effectiveBalance,
+                    whaleTradeUsdc: effectiveTrade.sizeUsdc,
+                    marketPrice: effectiveTrade.price,
+                    currentMarketExposureUsdc: currentMarketExposure,
+                    currentTargetExposureUsdc: currentWhaleExposure,
+                    openPositionsCount,
+                    hasExistingPositionOnMarket: existingMarketPositions.length > 0,
+                    dailyRealizedPnlUsdc: metrics?.dailyRealizedPnlUsdc ?? 0,
+                    secondsSinceLastMarketBuy,
+                    consecutiveWins: metrics?.consecutiveWins,
+                    consecutiveLosses: metrics?.consecutiveLosses,
+                });
+
+                if (!simulation.accepted) {
+                    return {
+                        accepted: false as const,
+                        reason: simulation.rejectionReason ?? "ORDRE_REJETE",
+                        intendedSnapshot: buildIntendedSnapshot(),
+                        effectiveBalance,
+                        maxBotBudget,
+                        initialCapitalUsdc: metrics?.initialCapitalUsdc,
+                    };
+                }
+
+                // Commit immédiat de la réservation atomique avant de libérer allocationLocks
+                this.inFlightReservations.set(reservationId, {
+                    id: reservationId,
+                    isDryRun: isTargetDryRun,
+                    conditionId: effectiveTrade.conditionId,
+                    targetAddress: normalizedTargetAddr,
+                    cashUsdc: simulation.finalOrderUsdc,
+                });
+
+                return {
+                    accepted: true as const,
+                    allocatedSizeUsdc: simulation.finalOrderUsdc,
+                    effectiveBalance,
+                    maxBotBudget,
+                    initialCapitalUsdc: metrics?.initialCapitalUsdc,
+                };
+            }
         );
 
-        if (!evaluation.isValid) {
+        const buildIntendedSnapshot = (intendedPrice = effectiveTrade.price) => ({
+            ...estimateIntendedOrderUsdc({
+                config,
+                target,
+                effectiveBalanceUsdc: allocation.effectiveBalance,
+                referenceCapitalUsdc:
+                    allocation.maxBotBudget > 0
+                        ? allocation.maxBotBudget
+                        : allocation.initialCapitalUsdc,
+                whaleTradeUsdc: effectiveTrade.sizeUsdc,
+                intendedPrice,
+            }),
+            intendedPrice,
+        });
+
+        if (!allocation.accepted) {
             await this.handleRejection(
                 effectiveTrade,
                 target,
-                evaluation.reason,
+                allocation.reason,
                 isTargetDryRun,
-                buildIntendedSnapshot(currentPrice ?? trade.price),
+                allocation.intendedSnapshot,
                 rules.notifications
             );
             return null;
         }
 
-        const allocatedSizeUsdc = simulation.finalOrderUsdc;
-        let effectiveOrderUsdc = allocatedSizeUsdc;
+        const releaseReservation = () => {
+            this.inFlightReservations.delete(reservationId);
+        };
 
-        // 3. Garde-fous carnet anti-slippage : spread excessif, liquidité disponible sous maxPrice & sizing FAK
-        if (orderBookSnapshot && orderBookSnapshot.asks.length > 0) {
-            const bestAsk = orderBookSnapshot.asks[0]?.price ?? null;
-            const bestBid = orderBookSnapshot.bids[0]?.price ?? null;
-            const spreadCheck = evaluateOrderBookSpread(bestAsk, bestBid);
-            if (!spreadCheck.isValid) {
-                await this.handleRejection(
-                    effectiveTrade,
-                    target,
-                    spreadCheck.reason,
-                    isTargetDryRun,
-                    buildIntendedSnapshot(bestAsk ?? trade.price),
-                    rules.notifications
-                );
-                return null;
-            }
-
-            const maxAllowedPrice = floorPriceToTick(
-                effectiveTrade.price * (1 + rules.maxSlippagePercent / 100),
-                orderBookSnapshot.tickSize
-            );
-            const depthWalk = walkOrderBookForBuy(
-                orderBookSnapshot,
-                allocatedSizeUsdc,
-                maxAllowedPrice
-            );
-            if (depthWalk.fillableUsdc < MIN_POLYMARKET_ORDER_USDC) {
-                await this.handleRejection(
-                    effectiveTrade,
-                    target,
-                    `LIQUIDITE_INSUFFISANTE_SOUS_SLIPPAGE (Disponible: ${depthWalk.fillableUsdc.toFixed(2)} USDC < Min: ${MIN_POLYMARKET_ORDER_USDC.toFixed(2)} USDC sous maxPrice=${maxAllowedPrice.toFixed(4)})`,
-                    isTargetDryRun,
-                    buildIntendedSnapshot(bestAsk ?? trade.price),
-                    rules.notifications
-                );
-                return null;
-            }
-            if (depthWalk.fillableUsdc < allocatedSizeUsdc) {
-                effectiveOrderUsdc = Math.floor(depthWalk.fillableUsdc * 100) / 100;
-                console.log(
-                    `[ReplicateTrade] Carnet fin sur ACHAT ${target.alias} : taille adaptée ${allocatedSizeUsdc.toFixed(2)} -> ${effectiveOrderUsdc.toFixed(2)} USDC (VWAP=${depthWalk.vwapPrice?.toFixed(4) ?? "—"}, maxPrice=${maxAllowedPrice.toFixed(4)})`
-                );
-            }
-        }
-
-        console.log(
-            `[ReplicateTrade] Exécution ACHAT pour ${target.alias} sur ${effectiveTrade.marketQuestion} (${effectiveOrderUsdc.toFixed(2)} USDC)`
-        );
-
-        const maxNegativeSlippagePercent = resolveEffectiveMaxNegativeSlippagePercent(
-            config as RiskConfigWithSlippageGuard,
-            target as TargetWithSlippageGuard
-        );
-        let executedRaw: ExecutedTrade;
         try {
-            executedRaw = await targetExecutor.executeBuy(effectiveTrade, effectiveOrderUsdc, {
-                maxSlippagePercent: rules.maxSlippagePercent,
-                maxNegativeSlippagePercent,
-                targetPrice: effectiveTrade.price,
-                // FAK (Fill-And-Kill) : remplit ce qui est dispo sous maxPrice et annule le reste immédiatement.
-                orderType: "FAK",
-                ...(currentPrice !== null ? { currentMarketPrice: currentPrice } : {}),
-                ...(orderBookSnapshot?.tickSize !== undefined
-                    ? { tickSize: orderBookSnapshot.tickSize }
-                    : {}),
-                ...(orderBookSnapshot ? { orderBookSnapshot } : {}),
-            });
-        } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (msg.startsWith("CLOB_REJECTION")) {
+            // 3. Récupération du carnet complet (/book) préchargé en parallèle ; fallback /price
+            const orderBookSnapshot: OrderBookSnapshot | null = await orderBookPromise;
+            const tickForMaker = orderBookSnapshot?.tickSize ?? 0.01;
+            const makerCheckPrice =
+                rules.orderExecutionType === "GTC"
+                    ? roundPriceToTick(
+                          (rules.makerPostOnly
+                              ? (orderBookSnapshot?.bestBid ??
+                                orderBookSnapshot?.bids[0]?.price ??
+                                effectiveTrade.price)
+                              : effectiveTrade.price) +
+                              rules.makerPriceOffsetTicks * tickForMaker,
+                          tickForMaker
+                      )
+                    : null;
+            const currentPrice =
+                makerCheckPrice ??
+                orderBookSnapshot?.bestAsk ??
+                orderBookSnapshot?.asks[0]?.price ??
+                (await targetExecutor.getCurrentBestPrice(priceTokenId, "BUY"));
+            const evaluation = this.evaluateTrade.evaluate(
+                effectiveTrade,
+                currentPrice,
+                config,
+                target
+            );
+
+            if (!evaluation.isValid) {
                 await this.handleRejection(
                     effectiveTrade,
                     target,
-                    msg,
+                    evaluation.reason,
                     isTargetDryRun,
                     buildIntendedSnapshot(currentPrice ?? effectiveTrade.price),
                     rules.notifications
                 );
                 return null;
             }
-            throw err;
-        }
-        const executed: ExecutedTrade = {
-            ...executedRaw,
-            isDryRun: isTargetDryRun,
-            whaleShares: executedRaw.whaleShares ?? effectiveTrade.sizeShares,
-            whaleSizeUsdc: executedRaw.whaleSizeUsdc ?? effectiveTrade.sizeUsdc,
-        };
-        const now = Date.now();
-        const cooldownMs = rules.buyCooldownSeconds * 1000;
-        this.maxObservedCooldownMs = Math.max(this.maxObservedCooldownMs, cooldownMs);
-        this.lastBuyTimestampByTargetCondition.set(cooldownKey, now);
-        this.pruneBuyTimestamps(
-            now,
-            Math.max(this.rejectionThrottleMs, this.maxObservedCooldownMs)
-        );
-        await Promise.all([
-            this.apiClient.recordTrade(executed),
-            this.recordWhaleSignal(effectiveTrade, target, {
-                isDryRun: executed.isDryRun,
-                botAction: "REPLICATED",
-                botTradeId: executed.id,
-                botCostUsdc: executed.costUsdc,
-                botShares: executed.shares,
-                botExecutedPrice: executed.executedPrice,
-            }),
-        ]);
-        if (rules.notifications.discordEnabled && rules.notifications.notifyOnBuy) {
-            this.dispatchNotification(() =>
-                this.notifier.sendBuyAlert(
-                    executed,
-                    target,
-                    rules.notifications.discordWebhookUrl ?? undefined
-                )
+
+            const allocatedSizeUsdc = allocation.allocatedSizeUsdc;
+            let effectiveOrderUsdc = allocatedSizeUsdc;
+
+            // 4. Garde-fous carnet : spreadPoints (#3) ou spread piège legacy, liquidité % (#3) & sizing FAK
+            if (orderBookSnapshot && orderBookSnapshot.asks.length > 0) {
+                const bestAsk =
+                    orderBookSnapshot.bestAsk ?? orderBookSnapshot.asks[0]?.price ?? null;
+                const bestBid =
+                    orderBookSnapshot.bestBid ?? orderBookSnapshot.bids[0]?.price ?? null;
+
+                if (rules.maxSpreadPoints > 0) {
+                    const spreadPts = getOrderBookSpreadPoints(orderBookSnapshot);
+                    if (spreadPts !== null && spreadPts > rules.maxSpreadPoints + 1e-9) {
+                        await this.handleRejection(
+                            effectiveTrade,
+                            target,
+                            `SPREAD_TROP_LARGE (Spread: ${spreadPts.toFixed(1)} pts > Max: ${rules.maxSpreadPoints.toFixed(1)} pts, bid=${bestBid?.toFixed(3)}, ask=${bestAsk?.toFixed(3)})`,
+                            isTargetDryRun,
+                            buildIntendedSnapshot(bestAsk ?? effectiveTrade.price),
+                            rules.notifications
+                        );
+                        return null;
+                    }
+                } else {
+                    const spreadCheck = evaluateOrderBookSpread(bestAsk, bestBid);
+                    if (!spreadCheck.isValid) {
+                        await this.handleRejection(
+                            effectiveTrade,
+                            target,
+                            spreadCheck.reason,
+                            isTargetDryRun,
+                            buildIntendedSnapshot(bestAsk ?? effectiveTrade.price),
+                            rules.notifications
+                        );
+                        return null;
+                    }
+                }
+
+                const maxAllowedPrice = floorPriceToTick(
+                    effectiveTrade.price * (1 + rules.maxSlippagePercent / 100),
+                    orderBookSnapshot.tickSize
+                );
+
+                if (rules.minOrderbookLiquidityPercent > 0) {
+                    const totalDepth = walkOrderBookForBuy(
+                        orderBookSnapshot,
+                        Number.MAX_SAFE_INTEGER,
+                        maxAllowedPrice
+                    );
+                    const requiredUsdc =
+                        allocatedSizeUsdc * (rules.minOrderbookLiquidityPercent / 100);
+                    if (totalDepth.fillableUsdc + 1e-9 < requiredUsdc) {
+                        await this.handleRejection(
+                            effectiveTrade,
+                            target,
+                            `LIQUIDITE_CARNET_INSUFFISANTE (Dispo ask: ${totalDepth.fillableUsdc.toFixed(2)} USDC < ${rules.minOrderbookLiquidityPercent}% de ${allocatedSizeUsdc.toFixed(2)} USDC [${requiredUsdc.toFixed(2)} USDC])`,
+                            isTargetDryRun,
+                            buildIntendedSnapshot(bestAsk ?? effectiveTrade.price),
+                            rules.notifications
+                        );
+                        return null;
+                    }
+                }
+
+                if (rules.orderExecutionType !== "GTC") {
+                    const depthWalk = walkOrderBookForBuy(
+                        orderBookSnapshot,
+                        allocatedSizeUsdc,
+                        maxAllowedPrice
+                    );
+                    if (depthWalk.fillableUsdc < MIN_POLYMARKET_ORDER_USDC) {
+                        await this.handleRejection(
+                            effectiveTrade,
+                            target,
+                            `LIQUIDITE_INSUFFISANTE_SOUS_SLIPPAGE (Disponible: ${depthWalk.fillableUsdc.toFixed(2)} USDC < Min: ${MIN_POLYMARKET_ORDER_USDC.toFixed(2)} USDC sous maxPrice=${maxAllowedPrice.toFixed(4)})`,
+                            isTargetDryRun,
+                            buildIntendedSnapshot(bestAsk ?? effectiveTrade.price),
+                            rules.notifications
+                        );
+                        return null;
+                    }
+                    if (depthWalk.fillableUsdc < allocatedSizeUsdc) {
+                        effectiveOrderUsdc = Math.floor(depthWalk.fillableUsdc * 100) / 100;
+                        const activeRes = this.inFlightReservations.get(reservationId);
+                        if (activeRes) {
+                            activeRes.cashUsdc = effectiveOrderUsdc;
+                        }
+                        console.log(
+                            `[ReplicateTrade] Carnet fin sur ACHAT ${target.alias} : taille adaptée ${allocatedSizeUsdc.toFixed(2)} -> ${effectiveOrderUsdc.toFixed(2)} USDC (VWAP=${depthWalk.vwapPrice?.toFixed(4) ?? "—"}, maxPrice=${maxAllowedPrice.toFixed(4)})`
+                        );
+                    }
+                }
+            }
+
+            console.log(
+                `[ReplicateTrade] Exécution ACHAT ${rules.orderExecutionType} pour ${target.alias} sur ${effectiveTrade.marketQuestion} (${effectiveOrderUsdc.toFixed(2)} USDC)`
             );
+
+            let executedRaw: BuyExecutionResult;
+            try {
+                executedRaw = await targetExecutor.executeBuy(effectiveTrade, effectiveOrderUsdc, {
+                    maxSlippagePercent: rules.maxSlippagePercent,
+                    maxNegativeSlippagePercent: rules.maxNegativeSlippagePercent,
+                    targetPrice: effectiveTrade.price,
+                    orderType: rules.orderExecutionType,
+                    makerPostOnly: rules.makerPostOnly,
+                    makerPriceOffsetTicks: rules.makerPriceOffsetTicks,
+                    makerRestTimeoutSeconds: rules.makerRestTimeoutSeconds,
+                    ...(currentPrice !== null ? { currentMarketPrice: currentPrice } : {}),
+                    ...(orderBookSnapshot?.tickSize !== undefined
+                        ? { tickSize: orderBookSnapshot.tickSize }
+                        : {}),
+                    ...(orderBookSnapshot ? { orderBookSnapshot } : {}),
+                });
+            } catch (err: unknown) {
+                const msg = err instanceof Error ? err.message : String(err);
+                if (msg.startsWith("CLOB_REJECTION")) {
+                    await this.handleRejection(
+                        effectiveTrade,
+                        target,
+                        msg,
+                        isTargetDryRun,
+                        buildIntendedSnapshot(currentPrice ?? effectiveTrade.price),
+                        rules.notifications
+                    );
+                    return null;
+                }
+
+                // Erreur technique réelle -> alimenter le circuit breaker par baleine (#4)
+                if (rules.maxConsecutiveTargetFailures > 0 && this.apiClient.recordTargetFailure) {
+                    const updatedTarget = await this.apiClient
+                        .recordTargetFailure(target.address, {
+                            isDryRun: isTargetDryRun,
+                            reason: msg,
+                            maxConsecutiveFailures: rules.maxConsecutiveTargetFailures,
+                            cooldownMinutes: rules.targetFailureCooldownMinutes,
+                        })
+                        .catch(() => null);
+                    const updatedCb =
+                        updatedTarget?.circuitBreaker?.[isTargetDryRun ? "dryRun" : "live"];
+                    if (updatedCb) {
+                        this.localCircuitBreakerByTargetMode.set(
+                            this.getTargetModeKey(target.address, isTargetDryRun),
+                            updatedCb
+                        );
+                    }
+                }
+
+                await this.handleRejection(
+                    effectiveTrade,
+                    target,
+                    msg.startsWith("CLOB_ERROR") ? msg : `CLOB_ERROR: ${msg}`,
+                    isTargetDryRun,
+                    buildIntendedSnapshot(currentPrice ?? effectiveTrade.price),
+                    rules.notifications
+                );
+                return null;
+            }
+
+            // 5. Ordre Maker GTC en attente : transfert de réservation à MakerOrderTracker et libération immédiate du verrou conditionId
+            if (executedRaw.pendingMakerOrder || executedRaw.status === "EXECUTING") {
+                const pendingOrder = executedRaw.pendingMakerOrder;
+                const { pendingMakerOrder: _omitPending, ...executedTradeOnly } = executedRaw;
+                const executedExecuting: ExecutedTrade = {
+                    ...executedTradeOnly,
+                    isDryRun: isTargetDryRun,
+                    whaleShares: executedRaw.whaleShares ?? effectiveTrade.sizeShares,
+                    whaleSizeUsdc: executedRaw.whaleSizeUsdc ?? effectiveTrade.sizeUsdc,
+                };
+                if (pendingOrder) {
+                    this.makerOrderTracker.track({
+                        order: {
+                            ...pendingOrder,
+                            isDryRun: isTargetDryRun,
+                            trade: effectiveTrade,
+                        },
+                        target,
+                        rules,
+                        executor: targetExecutor,
+                        apiClient: this.apiClient,
+                        notifier: this.notifier,
+                        onFilled: (addr, cond) => {
+                            const ck = this.getCooldownKey(addr, cond);
+                            this.lastBuyTimestampByTargetCondition.set(ck, Date.now());
+                            this.localCircuitBreakerByTargetMode.delete(
+                                this.getTargetModeKey(addr, isTargetDryRun)
+                            );
+                            this.bumpFillCommitVersion(isTargetDryRun);
+                        },
+                    });
+                    // Libérer la réservation synchrone dès que MakerOrderTracker porte l'engagement
+                    releaseReservation();
+                }
+                return executedExecuting;
+            }
+
+            const executed: ExecutedTrade = {
+                ...executedRaw,
+                isDryRun: isTargetDryRun,
+                whaleShares: executedRaw.whaleShares ?? effectiveTrade.sizeShares,
+                whaleSizeUsdc: executedRaw.whaleSizeUsdc ?? effectiveTrade.sizeUsdc,
+            };
+            const now = Date.now();
+            const cooldownMs = rules.buyCooldownSeconds * 1000;
+            this.maxObservedCooldownMs = Math.max(this.maxObservedCooldownMs, cooldownMs);
+            this.lastBuyTimestampByTargetCondition.set(cooldownKey, now);
+            this.pruneBuyTimestamps(
+                now,
+                Math.max(this.rejectionThrottleMs, this.maxObservedCooldownMs)
+            );
+            await Promise.all([
+                this.apiClient.recordTrade(executed),
+                this.recordWhaleSignal(effectiveTrade, target, {
+                    isDryRun: executed.isDryRun,
+                    botAction: "REPLICATED",
+                    botTradeId: executed.id,
+                    botCostUsdc: executed.costUsdc,
+                    botShares: executed.shares,
+                    botExecutedPrice: executed.executedPrice,
+                }),
+            ]);
+            this.bumpFillCommitVersion(isTargetDryRun);
+            this.apiClient
+                .recordTargetSuccess?.(target.address, { isDryRun: isTargetDryRun })
+                .then(() => {
+                    this.localCircuitBreakerByTargetMode.delete(
+                        this.getTargetModeKey(target.address, isTargetDryRun)
+                    );
+                })
+                .catch(() => null);
+            if (rules.notifications.discordEnabled && rules.notifications.notifyOnBuy) {
+                this.dispatchNotification(() =>
+                    this.notifier.sendBuyAlert(
+                        executed,
+                        target,
+                        rules.notifications.discordWebhookUrl ?? undefined
+                    )
+                );
+            }
+            return executed;
+        } finally {
+            releaseReservation();
         }
-        return executed;
     }
 
     private computeEffectiveBalanceFromMetrics(
         rawWalletBalance: number,
         config: RiskConfig,
         allPositions: OpenPosition[],
-        metrics: MetricsSnapshot | null,
-        isTargetDryRun = Boolean(config.dryRun)
+        metrics: BotMetricsSnapshot | null,
+        isTargetDryRun = Boolean(config.dryRun),
+        reservedCashUsdc = 0
     ): {
         effectiveBalance: number;
         isAllocatedLimitHit: boolean;
@@ -635,10 +1030,15 @@ export class ReplicateTradeUseCase {
         botRemainingCash: number;
         sanctuarizedProfit: number;
     } {
-        const totalInvested = allPositions.reduce((sum, p) => sum + (p.totalInvestedUsdc || 0), 0);
+        const persistedInvested = allPositions.reduce(
+            (sum, p) => sum + (p.totalInvestedUsdc || 0),
+            0
+        );
+        const effectiveRawCash = Math.max(0, rawWalletBalance - reservedCashUsdc);
+        const effectiveInvested = persistedInvested + reservedCashUsdc;
         const fallbackCapital = isTargetDryRun
             ? (config.simulatedBalanceUsdc ?? 0)
-            : Math.max(0, rawWalletBalance) + totalInvested;
+            : Math.max(0, rawWalletBalance) + persistedInvested;
         const walletInitialCapital = metrics?.initialCapitalUsdc ?? fallbackCapital;
         const realizedPnl = metrics?.realizedPnlUsdc ?? 0;
         const peakRealizedPnl = Math.max(
@@ -654,14 +1054,13 @@ export class ReplicateTradeUseCase {
             profitReinvestmentPercent: config.profitReinvestmentPercent ?? 50.0,
             realizedPnlUsdc: realizedPnl,
             peakRealizedPnlUsdc: peakRealizedPnl,
-            totalInvestedUsdc: totalInvested,
-            availableCashUsdc: rawWalletBalance,
+            totalInvestedUsdc: effectiveInvested,
+            availableCashUsdc: effectiveRawCash,
         });
 
-        const safeRaw = Math.max(0, rawWalletBalance);
         return {
             effectiveBalance: breakdown.botUsableCashUsdc,
-            isAllocatedLimitHit: breakdown.botUsableCashUsdc < safeRaw,
+            isAllocatedLimitHit: breakdown.botUsableCashUsdc < effectiveRawCash,
             maxBotBudget: breakdown.maxBotBudgetUsdc,
             botRemainingCash: breakdown.botUsableCashUsdc,
             sanctuarizedProfit: breakdown.sanctuarizedProfitUsdc,
@@ -755,7 +1154,7 @@ export class ReplicateTradeUseCase {
         notifications?: TargetNotificationConfig
     ): Promise<void> {
         const now = Date.now();
-        const rejectionCategory = resolveBotRejectionCategory(reason, classifyRejectionCategory);
+        const rejectionCategory = classifyRejectionCategory(reason);
         const rejectedTradeId = `rej_${now}_${Math.random().toString(36).substring(2, 7)}`;
 
         const matchedPrefix = this.throttledRejectionPrefixes.find((prefix) =>

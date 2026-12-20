@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+# Dockerfile de développement local : utilise directement ./packages/shared
+# sans appeler npm.pkg.github.com ni exiger de GITHUB_TOKEN.
+FROM denoland/deno:2.9.8
+
+ENV DENO_DIR=/deno-dir
+
+WORKDIR /app
+
+COPY deno.json ./
+COPY src/ ./src/
+COPY --from=shared deno.json README.md* ./_shared/
+COPY --from=shared src/ ./_shared/src/
+
+RUN deno eval ' \
+        const cfg = JSON.parse(await Deno.readTextFile("./deno.json")); \
+        const sharedCfg = JSON.parse(await Deno.readTextFile("./_shared/deno.json")); \
+        cfg.imports = { ...(sharedCfg.imports ?? {}), ...(cfg.imports ?? {}), "@lotso-trading/shared": "./_shared/src/index.ts" }; \
+        await Deno.writeTextFile("./deno.json", `${JSON.stringify(cfg, null, 4)}\n`); \
+        await Deno.writeTextFile("./_shared/package.json", JSON.stringify({ name: "@lotso-trading/shared", version: sharedCfg.version || "1.0.0", build: sharedCfg.build })); \
+    ' \
+    && deno cache --min-dep-age=0 src/main.ts src/infrastructure/adapters/polymarket-clob.adapter.ts src/infrastructure/adapters/polygon-rpc-tracker.adapter.ts \
+    && deno check src/main.ts \
+    && mkdir -p /home/deno \
+    && chown -R deno:deno /app /deno-dir /home/deno
+
+USER deno
+
+CMD ["deno", "run", "--cached-only", "--v8-flags=--max-old-space-size=256,--max-semi-space-size=8", "--allow-env", "--allow-read=/app,/deno-dir,/tmp", "--allow-net", "--allow-sys=hostname,cpus,networkInterfaces,uid,gid,osRelease,homedir", "src/main.ts"]

@@ -25,6 +25,9 @@ export interface OrderBookSnapshot {
     readonly bids: readonly OrderBookLevel[];
     /** Trié par prix croissant (meilleur ask en premier). */
     readonly asks: readonly OrderBookLevel[];
+    readonly bestBid?: number | null;
+    readonly bestAsk?: number | null;
+    readonly spreadPoints?: number | null;
     readonly tickSize?: number;
     readonly minOrderSize?: number;
 }
@@ -82,6 +85,45 @@ export function ceilPriceToTick(price: number, tickSize?: number): number {
     return Math.min(0.999, Math.max(0.001, roundToDecimals(ceiled, 6)));
 }
 
+/**
+ * Arrondit au tick le plus proche et borne strictement dans [0.001, 0.999] (ordres Maker GTC).
+ */
+export function roundPriceToTick(price: number, tickSize?: number): number {
+    if (!Number.isFinite(price)) return 0.5;
+    const tick = normalizeTickSize(tickSize);
+    const rounded = Math.round(price / tick) * tick;
+    return Math.min(0.999, Math.max(0.001, roundToDecimals(rounded, 6)));
+}
+
+export function getOrderBookSpreadPoints(book: OrderBookSnapshot): number | null {
+    if (book.spreadPoints !== undefined) {
+        return book.spreadPoints;
+    }
+    const bestBid = book.bids[0]?.price ?? null;
+    const bestAsk = book.asks[0]?.price ?? null;
+    if (bestBid === null || bestAsk === null || bestAsk <= bestBid) {
+        return bestAsk !== null && bestBid !== null ? 0 : null;
+    }
+    return roundToDecimals((bestAsk - bestBid) * 100, 4);
+}
+
+export function computeBidDepthAtOrAbovePrice(
+    book: OrderBookSnapshot,
+    minBidPrice: number
+): { readonly fillableShares: number; readonly fillableUsdc: number } {
+    let fillableShares = 0;
+    let fillableUsdc = 0;
+    for (const level of book.bids) {
+        if (level.price + PRICE_EPSILON < minBidPrice) break;
+        fillableShares += level.size;
+        fillableUsdc += level.size * level.price;
+    }
+    return {
+        fillableShares: roundToDecimals(fillableShares, 4),
+        fillableUsdc: roundToDecimals(fillableUsdc, 4),
+    };
+}
+
 function parseLevels(raw: unknown): OrderBookLevel[] {
     if (!Array.isArray(raw)) return [];
     const levels: OrderBookLevel[] = [];
@@ -111,6 +153,12 @@ export function parseOrderBookSnapshot(
 
     const bids = parseLevels(obj.bids).sort((a, b) => b.price - a.price);
     const asks = parseLevels(obj.asks).sort((a, b) => a.price - b.price);
+    const bestBid = bids[0]?.price ?? null;
+    const bestAsk = asks[0]?.price ?? null;
+    const spreadPoints =
+        bestBid !== null && bestAsk !== null
+            ? roundToDecimals(Math.max(0, (bestAsk - bestBid) * 100), 4)
+            : null;
 
     const rawTick = Number(obj.tick_size ?? obj.tickSize);
     const tickSize = Number.isFinite(rawTick) && rawTick > 0 && rawTick < 1 ? rawTick : undefined;
@@ -127,6 +175,9 @@ export function parseOrderBookSnapshot(
         assetId,
         bids,
         asks,
+        bestBid,
+        bestAsk,
+        spreadPoints,
         ...(tickSize !== undefined ? { tickSize } : {}),
         ...(minOrderSize !== undefined ? { minOrderSize } : {}),
     };

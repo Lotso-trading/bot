@@ -1,6 +1,6 @@
 {
     "name": "@lotso-trading/bot",
-    "version": "1.2.0",
+    "version": "BETA",
     "build": "5",
     "exports": "./src/main.ts",
     "imports": {

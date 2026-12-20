@@ -1,10 +1,15 @@
 import { assertEquals, assertRejects } from "jsr:@std/assert";
 import {
+    DEFAULT_MAX_NEGATIVE_SLIPPAGE_PERCENT,
     DEFAULT_RISK_CONFIG,
     type DetectedTrade,
     type ExecutedTrade,
+    evaluateBuyNegativeSlippage,
+    evaluateResolutionHorizon,
     type OpenPosition,
     type RiskConfig,
+    resolveEffectiveMaxNegativeSlippagePercent,
+    resolveEffectiveMaxResolutionDays,
     type TargetTrader,
 } from "@lotso-trading/shared";
 import { OrderPostStatus } from "@polymarket/client";
@@ -13,17 +18,8 @@ import { ReplicateTradeUseCase } from "../src/application/use-cases/replicate-tr
 import { SettlePositionsUseCase } from "../src/application/use-cases/settle-positions.use-case.ts";
 import { mapWithConcurrency } from "../src/common/async-pool.ts";
 import { fetchJson } from "../src/common/http-client.ts";
-import {
-    evaluateResolutionHorizon,
-    MarketHorizonResolver,
-    resolveEffectiveMaxResolutionDays,
-} from "../src/common/market-horizon.ts";
+import { MarketHorizonResolver } from "../src/common/market-horizon.ts";
 import { polygonChain } from "../src/common/polygon-chain.ts";
-import {
-    DEFAULT_MAX_NEGATIVE_SLIPPAGE_PERCENT,
-    evaluateBuyNegativeSlippage,
-    resolveEffectiveMaxNegativeSlippagePercent,
-} from "../src/common/slippage-guard.ts";
 import type { IApiClientPort } from "../src/domain/ports/api-client.port.ts";
 import type { ExecutionOptions, IExecutorPort } from "../src/domain/ports/executor.port.ts";
 import type { INotifierPort } from "../src/domain/ports/notifier.port.ts";

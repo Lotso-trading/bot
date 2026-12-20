@@ -1,4 +1,10 @@
-import type { DetectedTrade, ExecutedTrade, OpenPosition } from "@lotso-trading/shared";
+import {
+    DEFAULT_MAX_NEGATIVE_SLIPPAGE_PERCENT,
+    type DetectedTrade,
+    type ExecutedTrade,
+    evaluateBuyNegativeSlippage,
+    type OpenPosition,
+} from "@lotso-trading/shared";
 import { fetchJson } from "../../common/http-client.ts";
 import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
 import {
@@ -7,14 +13,16 @@ import {
     MIN_POLYMARKET_ORDER_USDC,
     type OrderBookSnapshot,
     parseOrderBookSnapshot,
+    roundPriceToTick,
     walkOrderBookForBuy,
     walkOrderBookForSell,
 } from "../../common/orderbook-slippage.ts";
-import {
-    DEFAULT_MAX_NEGATIVE_SLIPPAGE_PERCENT,
-    evaluateBuyNegativeSlippage,
-} from "../../common/slippage-guard.ts";
-import type { ExecutionOptions, IExecutorPort } from "../../domain/ports/executor.port.ts";
+import type {
+    BuyExecutionResult,
+    ExecutionOptions,
+    IExecutorPort,
+    MakerOrderStatusResult,
+} from "../../domain/ports/executor.port.ts";
 
 export class DryRunExecutorAdapter implements IExecutorPort {
     private simulatedBalanceUsdc: number;
@@ -85,13 +93,116 @@ export class DryRunExecutorAdapter implements IExecutorPort {
         }
     }
 
+    private readonly simulatedPendingOrders = new Map<
+        string,
+        { tokenId: string; limitPrice: number; requestedShares: number }
+    >();
+
     async executeBuy(
         trade: DetectedTrade,
         sizeUsdc: number,
         options?: ExecutionOptions
-    ): Promise<ExecutedTrade> {
+    ): Promise<BuyExecutionResult> {
         const priceTokenId = trade.assetAddress || trade.conditionId;
         const book = options?.orderBookSnapshot;
+
+        if (options?.orderType === "GTC") {
+            const tickSize = options.tickSize ?? book?.tickSize ?? 0.01;
+            const postOnly = options.makerPostOnly ?? true;
+            const offsetTicks = options.makerPriceOffsetTicks ?? 0;
+            const bestBid = book?.bestBid ?? book?.bids[0]?.price ?? null;
+            const bestAsk =
+                book?.bestAsk ??
+                book?.asks[0]?.price ??
+                (await this.getCurrentBestPrice(priceTokenId, "BUY"));
+            const basePrice = postOnly ? (bestBid ?? trade.price) : trade.price;
+            const limitPrice = roundPriceToTick(basePrice + offsetTicks * tickSize, tickSize);
+            const requestedShares =
+                limitPrice > 0 ? Math.floor((sizeUsdc / limitPrice) * 100) / 100 : 0;
+            const now = Date.now();
+            const orderId = `sim_gtc_${now}_${Math.random().toString(36).substring(2, 7)}`;
+
+            if (bestAsk !== null && bestAsk <= limitPrice + 1e-9 && requestedShares > 0) {
+                const execPrice = Math.min(limitPrice, bestAsk);
+                const actualCost = Math.round(requestedShares * execPrice * 100) / 100;
+                this.simulatedBalanceUsdc = Math.max(0, this.simulatedBalanceUsdc - actualCost);
+                return {
+                    id: `sim_buy_${now}_${Math.random().toString(36).substring(2, 7)}`,
+                    detectedTradeId: trade.id,
+                    targetAddress: trade.targetAddress,
+                    conditionId: trade.conditionId,
+                    assetAddress: trade.assetAddress,
+                    marketSlug: trade.marketSlug,
+                    eventSlug: trade.eventSlug,
+                    marketQuestion: trade.marketQuestion,
+                    outcomeLabel: trade.outcomeLabel,
+                    ...pickMarketOptionFields(trade as Partial<MarketOptionFields>),
+                    endDate: trade.endDate,
+                    side: "BUY",
+                    targetPrice: trade.price,
+                    executedPrice: execPrice,
+                    slippagePercent:
+                        trade.price > 0 ? ((execPrice - trade.price) / trade.price) * 100 : 0,
+                    shares: requestedShares,
+                    costUsdc: actualCost,
+                    whaleShares: trade.sizeShares,
+                    whaleSizeUsdc: trade.sizeUsdc,
+                    orderId,
+                    orderExecutionType: "GTC",
+                    status: "FILLED",
+                    isDryRun: true,
+                    executedAt: now,
+                };
+            }
+
+            const reservedUsdc = Math.round(requestedShares * limitPrice * 100) / 100;
+            this.simulatedPendingOrders.set(orderId, {
+                tokenId: priceTokenId,
+                limitPrice,
+                requestedShares,
+            });
+            return {
+                id: orderId,
+                detectedTradeId: trade.id,
+                targetAddress: trade.targetAddress,
+                conditionId: trade.conditionId,
+                assetAddress: trade.assetAddress,
+                marketSlug: trade.marketSlug,
+                eventSlug: trade.eventSlug,
+                marketQuestion: trade.marketQuestion,
+                outcomeLabel: trade.outcomeLabel,
+                ...pickMarketOptionFields(trade as Partial<MarketOptionFields>),
+                endDate: trade.endDate,
+                side: "BUY",
+                targetPrice: trade.price,
+                executedPrice: limitPrice,
+                slippagePercent:
+                    trade.price > 0 ? ((limitPrice - trade.price) / trade.price) * 100 : 0,
+                shares: requestedShares,
+                costUsdc: reservedUsdc,
+                whaleShares: trade.sizeShares,
+                whaleSizeUsdc: trade.sizeUsdc,
+                orderId,
+                orderExecutionType: "GTC",
+                status: "EXECUTING",
+                isDryRun: true,
+                executedAt: now,
+                pendingMakerOrder: {
+                    orderId,
+                    tokenId: priceTokenId,
+                    side: "BUY",
+                    limitPrice,
+                    requestedShares,
+                    reservedUsdc,
+                    targetAddress: trade.targetAddress,
+                    trade,
+                    isDryRun: true,
+                    makerPostOnly: postOnly,
+                    createdAt: now,
+                    timeoutSeconds: Math.max(0, options.makerRestTimeoutSeconds ?? 30),
+                },
+            };
+        }
         const marketPrice =
             book?.asks[0]?.price ??
             options?.currentMarketPrice ??
@@ -187,10 +298,47 @@ export class DryRunExecutorAdapter implements IExecutorPort {
             costUsdc: actualCost,
             whaleShares: trade.sizeShares,
             whaleSizeUsdc: trade.sizeUsdc,
+            orderExecutionType: options?.orderType ?? "FAK",
             status: "FILLED",
             isDryRun: true,
             executedAt: Date.now(),
         };
+    }
+
+    async getMakerOrderStatus(
+        orderId: string,
+        tokenId?: string,
+        limitPrice?: number
+    ): Promise<MakerOrderStatusResult> {
+        const stored = this.simulatedPendingOrders.get(orderId);
+        const effToken = tokenId ?? stored?.tokenId;
+        const effLimit = limitPrice ?? stored?.limitPrice ?? 0;
+        const reqShares = stored?.requestedShares ?? 0;
+        if (effToken && effLimit > 0) {
+            const book = await this.getOrderBookSnapshot(effToken);
+            const bestAsk = book?.bestAsk ?? book?.asks[0]?.price ?? null;
+            if (bestAsk !== null && bestAsk <= effLimit + 1e-9) {
+                this.simulatedPendingOrders.delete(orderId);
+                return {
+                    orderId,
+                    status: "MATCHED",
+                    filledShares: reqShares,
+                    limitPrice: effLimit,
+                    filledUsdc: Math.round(reqShares * effLimit * 100) / 100,
+                };
+            }
+        }
+        return {
+            orderId,
+            status: stored ? "LIVE" : "CANCELED",
+            filledShares: 0,
+            limitPrice: effLimit,
+            filledUsdc: 0,
+        };
+    }
+
+    async cancelMakerOrder(orderId: string): Promise<void> {
+        this.simulatedPendingOrders.delete(orderId);
     }
 
     async executeSell(
@@ -274,6 +422,8 @@ export class DryRunExecutorAdapter implements IExecutorPort {
             slippagePercent,
             shares: actualShares,
             costUsdc: proceeds,
+            ...(options?.exitReason ? { exitReason: options.exitReason } : {}),
+            orderExecutionType: options?.orderType ?? "FAK",
             status: "FILLED",
             isDryRun: true,
             executedAt: Date.now(),

@@ -25,6 +25,7 @@ export type BalanceAllowanceFetcher = (
 ) => Promise<BalanceAllowanceResult>;
 
 export type MarketOrderRequestParam = Parameters<SecureClient["placeMarketOrder"]>[0];
+export type LimitOrderRequestParam = Parameters<SecureClient["placeLimitOrder"]>[0];
 
 export interface SecureClientLike {
     readonly account: {
@@ -34,7 +35,17 @@ export interface SecureClientLike {
     };
     fetchPrice(request: { assetId: string; side: OrderSide }): Promise<string>;
     fetchOrderBook?(request: { assetId: string }): Promise<unknown>;
+    fetchTickSize?(request: { assetId: string }): Promise<string | number>;
     placeMarketOrder(request: MarketOrderRequestParam): Promise<OrderResponse>;
+    placeLimitOrder?(request: LimitOrderRequestParam): Promise<OrderResponse>;
+    fetchOrder?(request: { orderId: string }): Promise<{
+        id: string;
+        status: string;
+        price: string | number;
+        originalSize?: string | number;
+        sizeMatched?: string | number;
+    } | null>;
+    cancelOrder?(request: { orderId: string }): Promise<unknown>;
     fetchTradingApprovalsState?(): Promise<{ isFullyApproved: boolean; missing: unknown }>;
     setupTradingApprovals?(): Promise<void>;
     redeemPositions?(request: { conditionId: string }): Promise<{

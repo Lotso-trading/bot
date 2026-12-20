@@ -6,11 +6,15 @@ import {
     type RiskConfig,
     type TargetTrader,
 } from "@lotso-trading/shared";
+import { MakerOrderTracker } from "../application/services/maker-order-tracker.ts";
 import { AutoRedeemUseCase } from "../application/use-cases/auto-redeem.use-case.ts";
+import { MonitorExitsUseCase } from "../application/use-cases/monitor-exits.use-case.ts";
 import { ReplicateTradeUseCase } from "../application/use-cases/replicate-trade.use-case.ts";
 import { SettlePositionsUseCase } from "../application/use-cases/settle-positions.use-case.ts";
 import { SyncWhaleSnapshotsUseCase } from "../application/use-cases/sync-whale-snapshots.use-case.ts";
 import { BotLogger, type BotLogTransport } from "../common/bot-logger.ts";
+import { closeSharedHttpClient } from "../common/http-client.ts";
+import { KeyedLocks } from "../common/keyed-lock.ts";
 import { type BotBootstrapConfig, loadBotBootstrapConfig } from "../config/bot.config.ts";
 import type { IApiClientPort } from "../domain/ports/api-client.port.ts";
 import type { IExecutorPort } from "../domain/ports/executor.port.ts";
@@ -26,6 +30,7 @@ import {
     type SystemConfigChangeCallback,
     type TargetChangeCallback,
 } from "../infrastructure/adapters/api-websocket-client.adapter.ts";
+import { ClobOrderBookWsAdapter } from "../infrastructure/adapters/clob-orderbook-ws.adapter.ts";
 import { DiscordWebhookAdapter } from "../infrastructure/adapters/discord-webhook.adapter.ts";
 import { DryRunExecutorAdapter } from "../infrastructure/adapters/dry-run-executor.adapter.ts";
 import { HybridTrackerAdapter } from "../infrastructure/adapters/hybrid-tracker.adapter.ts";
@@ -87,11 +92,15 @@ export interface BotRunnerDeps {
     readonly createTracker?: (
         runtimeConfig: BotRuntimeSecretsConfig
     ) => Promise<ITrackerPort> | ITrackerPort;
+    readonly createOrderBookWs?: (
+        runtimeConfig: BotRuntimeSecretsConfig
+    ) => ClobOrderBookWsAdapter | null;
     readonly backoff?: BotRunnerBackoffOptions;
     readonly registerSignalListeners?: boolean;
     readonly exitProcess?: (code: number) => void;
     readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
     readonly reconcileIntervalMs?: number;
+    readonly exitMonitorIntervalMs?: number;
 }
 
 function readVersionFromJson(fileUrl: URL, fallback: string): string {
@@ -255,8 +264,44 @@ function hasTrackerConfigChanged(
         prev.polygonRpcUrl !== next.polygonRpcUrl ||
         prev.polygonWsRpcUrl !== next.polygonWsRpcUrl ||
         prev.ctfExchangeAddress !== next.ctfExchangeAddress ||
+        prev.negRiskExchangeAddress !== next.negRiskExchangeAddress ||
         prev.debugPolygonRpc !== next.debugPolygonRpc
     );
+}
+
+function wrapExecutorWithOrderBookCache(
+    executor: IExecutorPort,
+    orderBookWs: ClobOrderBookWsAdapter | null
+): IExecutorPort {
+    if (!orderBookWs || typeof executor.getOrderBookSnapshot !== "function") {
+        return executor;
+    }
+    const baseGetOrderBook = executor.getOrderBookSnapshot.bind(executor);
+    const redeemWinningPosition = executor.redeemWinningPosition?.bind(executor);
+    const ensureApprovals = executor.ensureApprovals?.bind(executor);
+    const getMakerOrderStatus = executor.getMakerOrderStatus?.bind(executor);
+    const cancelMakerOrder = executor.cancelMakerOrder?.bind(executor);
+
+    return {
+        ...executor,
+        getAvailableBalanceUsdc: (forceRefresh) => executor.getAvailableBalanceUsdc(forceRefresh),
+        getCurrentBestPrice: (conditionId, side) => executor.getCurrentBestPrice(conditionId, side),
+        executeBuy: (trade, sizeUsdc, options) => executor.executeBuy(trade, sizeUsdc, options),
+        executeSell: (position, sharesToSell, marketPrice, targetAddress, options) =>
+            executor.executeSell(position, sharesToSell, marketPrice, targetAddress, options),
+        ...(redeemWinningPosition ? { redeemWinningPosition } : {}),
+        ...(ensureApprovals ? { ensureApprovals } : {}),
+        ...(getMakerOrderStatus ? { getMakerOrderStatus } : {}),
+        ...(cancelMakerOrder ? { cancelMakerOrder } : {}),
+        getOrderBookSnapshot: (assetId: string) => {
+            orderBookWs.subscribeAssets([assetId]);
+            const cached = orderBookWs.getSnapshot(assetId);
+            if (cached) {
+                return Promise.resolve(cached);
+            }
+            return baseGetOrderBook(assetId);
+        },
+    };
 }
 
 function hasLiveExecutorConfigChanged(
@@ -290,6 +335,7 @@ interface LiveExecutorResolution {
 export class BotRunner {
     private isRunning = false;
     private tracker: ITrackerPort | null = null;
+    private orderBookWs: ClobOrderBookWsAdapter | null = null;
     private targetMap: Map<string, TargetTrader> = new Map();
     private wsClient: ApiWebSocketClientLike | null = null;
     private wsUnsubscribers: Array<() => void> = [];
@@ -297,6 +343,9 @@ export class BotRunner {
     private isReconciling = false;
     private reconcileRequestedAgain = false;
     private reconcilePromise: Promise<void> | null = null;
+    private exitMonitorTimer: ReturnType<typeof setTimeout> | null = null;
+    private isMonitoringExits = false;
+    private exitMonitorPromise: Promise<void> | null = null;
     private targetSyncPromise: Promise<void> | null = null;
     private targetSyncDirty = false;
     private lastTargetsSyncAt = 0;
@@ -313,6 +362,7 @@ export class BotRunner {
     private liveExecutor: IExecutorPort | null = null;
     private hasValidLiveExecutor = false;
     private replicateUseCase: ReplicateTradeUseCase | null = null;
+    private monitorExitsUseCase: MonitorExitsUseCase | null = null;
     private autoRedeemUseCase: AutoRedeemUseCase | null = null;
     private settlePositionsUseCase: SettlePositionsUseCase | null = null;
     private syncWhaleSnapshotsUseCase: SyncWhaleSnapshotsUseCase | null = null;
@@ -425,6 +475,10 @@ export class BotRunner {
             const notifier = this.buildNotifier(runtimeConfig);
             this.notifier = notifier;
 
+            const orderBookWs = this.createOrderBookWs(runtimeConfig);
+            this.orderBookWs = orderBookWs;
+            orderBookWs?.start();
+
             const dryRunExecutor = this.buildDryRunExecutor(runtimeConfig, apiClient, riskConfig);
             this.dryRunExecutor = dryRunExecutor;
 
@@ -439,14 +493,29 @@ export class BotRunner {
             this.liveExecutor = liveResolution.executor;
             this.hasValidLiveExecutor = liveResolution.isValidLive;
 
+            const conditionLocks = new KeyedLocks();
+            const makerOrderTracker = new MakerOrderTracker();
             const replicateUseCase = new ReplicateTradeUseCase(
                 apiClient,
                 liveResolution.executor,
                 notifier,
                 dryRunExecutor,
-                { clobApiUrl: runtimeConfig.polymarketClobApiUrl }
+                {
+                    clobApiUrl: runtimeConfig.polymarketClobApiUrl,
+                    conditionLocks,
+                    makerOrderTracker,
+                }
             );
             this.replicateUseCase = replicateUseCase;
+
+            const monitorExitsUseCase = new MonitorExitsUseCase(
+                apiClient,
+                liveResolution.executor,
+                dryRunExecutor,
+                notifier,
+                conditionLocks
+            );
+            this.monitorExitsUseCase = monitorExitsUseCase;
 
             const autoRedeemUseCase = new AutoRedeemUseCase(
                 apiClient,
@@ -504,6 +573,8 @@ export class BotRunner {
             this.tracker = tracker;
 
             this.reconcilePromise = this.reconcileAutoRedeem();
+            this.isMonitoringExits = false;
+            this.scheduleNextExitMonitor();
 
             const initialTargets = this.getUniqueTargets();
             await tracker.start(initialTargets, onTradeDetected);
@@ -547,6 +618,10 @@ export class BotRunner {
                 clearTimeout(this.autoRedeemTimer);
                 this.autoRedeemTimer = null;
             }
+            if (this.exitMonitorTimer !== null) {
+                clearTimeout(this.exitMonitorTimer);
+                this.exitMonitorTimer = null;
+            }
 
             if (this.tracker) {
                 try {
@@ -555,6 +630,25 @@ export class BotRunner {
                     // Ignoré lors de la fermeture
                 }
                 this.tracker = null;
+            }
+
+            if (this.orderBookWs) {
+                try {
+                    this.orderBookWs.stop();
+                } catch (_err: unknown) {
+                    // Ignoré lors de la fermeture
+                }
+                this.orderBookWs = null;
+            }
+
+            closeSharedHttpClient();
+
+            if (this.replicateUseCase) {
+                try {
+                    await this.replicateUseCase.getMakerOrderTracker().cancelAll(2500);
+                } catch (_err: unknown) {
+                    // Ignoré lors de la fermeture
+                }
             }
 
             if (this.inFlightTradeTasks.size > 0) {
@@ -585,10 +679,13 @@ export class BotRunner {
             }
 
             await Promise.allSettled(
-                [this.reconcilePromise, this.configTransitionQueue].filter(
+                [this.reconcilePromise, this.exitMonitorPromise, this.configTransitionQueue].filter(
                     (p): p is Promise<void> => p !== null
                 )
             );
+            this.monitorExitsUseCase = null;
+            this.isMonitoringExits = false;
+            this.exitMonitorPromise = null;
 
             if (this.apiClient) {
                 try {
@@ -678,6 +775,23 @@ export class BotRunner {
         return new DiscordWebhookAdapter(buildDiscordWebhookConfig(runtimeConfig));
     }
 
+    private createOrderBookWs(
+        runtimeConfig: BotRuntimeSecretsConfig
+    ): ClobOrderBookWsAdapter | null {
+        if (this.deps.createOrderBookWs) {
+            return this.deps.createOrderBookWs(runtimeConfig);
+        }
+        // En tests injectés (executors/tracker mockés), éviter d'ouvrir un socket externe réel
+        if (
+            this.deps.createDryRunExecutor ||
+            this.deps.createLiveExecutor ||
+            this.deps.createTracker
+        ) {
+            return null;
+        }
+        return new ClobOrderBookWsAdapter();
+    }
+
     private buildDryRunExecutor(
         runtimeConfig: BotRuntimeSecretsConfig,
         apiClient: IApiClientPort,
@@ -686,14 +800,17 @@ export class BotRunner {
         if (this.deps.createDryRunExecutor) {
             return this.deps.createDryRunExecutor(runtimeConfig, apiClient, riskConfig);
         }
-        return new DryRunExecutorAdapter(
-            runtimeConfig.polymarketClobApiUrl,
-            riskConfig.simulatedBalanceUsdc ?? 1000.0,
-            () => apiClient.getAllOpenPositions(true),
-            async () => {
-                const m = await apiClient.getMetrics?.(true);
-                return m?.availableCashUsdc;
-            }
+        return wrapExecutorWithOrderBookCache(
+            new DryRunExecutorAdapter(
+                runtimeConfig.polymarketClobApiUrl,
+                riskConfig.simulatedBalanceUsdc ?? 1000.0,
+                () => apiClient.getAllOpenPositions(true),
+                async () => {
+                    const m = await apiClient.getMetrics?.(true);
+                    return m?.availableCashUsdc;
+                }
+            ),
+            this.orderBookWs
         );
     }
 
@@ -715,7 +832,11 @@ export class BotRunner {
                 runtimeConfig.polygonRpcUrl,
                 runtimeConfig.ctfExchangeAddress,
                 runtimeConfig.polygonWsRpcUrl,
-                runtimeConfig.debugPolygonRpc
+                runtimeConfig.debugPolygonRpc,
+                {
+                    negRiskExchangeAddress: runtimeConfig.negRiskExchangeAddress,
+                    clobApiUrl: runtimeConfig.polymarketClobApiUrl,
+                }
             );
         }
         return new HybridTrackerAdapter(apiTracker, polygonTracker);
@@ -791,7 +912,10 @@ export class BotRunner {
                 }
             }
 
-            return { executor: liveExec, isValidLive: true };
+            return {
+                executor: wrapExecutorWithOrderBookCache(liveExec, this.orderBookWs),
+                isValidLive: true,
+            };
         } catch (err: unknown) {
             botLogger.critical(
                 "LIVE_EXECUTOR_INIT_FAILED",
@@ -882,6 +1006,10 @@ export class BotRunner {
 
         unsubs.push(
             wsClient.onPositionClosed(async (data) => {
+                if (apiClient instanceof ApiBackendClientAdapter) {
+                    apiClient.invalidatePositionsCache();
+                    apiClient.invalidateMetricsCache();
+                }
                 try {
                     const isRedeemable =
                         data.closeReason === "RESOLVED_WIN" ||
@@ -985,6 +1113,7 @@ export class BotRunner {
                 this.currentRiskConfig = updatedConfig;
                 this.wsClient?.setDryRun?.(true);
                 replicateUseCase.setExecutors(nextLiveExecutor, dryRunExecutor);
+                this.monitorExitsUseCase?.setExecutors(nextLiveExecutor, dryRunExecutor);
                 autoRedeemUseCase.updateRuntime(dryRunExecutor, true, dryRunExecutor);
                 apiClient.setCachedBotConfig?.(updatedConfig, true);
             } else {
@@ -1007,6 +1136,7 @@ export class BotRunner {
                 this.currentRiskConfig = updatedConfig;
                 this.wsClient?.setDryRun?.(false);
                 replicateUseCase.setExecutors(activeLive, dryRunExecutor);
+                this.monitorExitsUseCase?.setExecutors(activeLive, dryRunExecutor);
                 autoRedeemUseCase.updateRuntime(activeLive, false, dryRunExecutor);
                 apiClient.setCachedBotConfig?.(updatedConfig, true);
             }
@@ -1093,6 +1223,7 @@ export class BotRunner {
             const activeLive =
                 this.liveExecutor ?? createFailClosedLiveExecutor("Exécuteur LIVE non initialisé");
             replicateUseCase.setExecutors(activeLive, dryRunExec);
+            this.monitorExitsUseCase?.setExecutors(activeLive, dryRunExec);
             autoRedeemUseCase.updateRuntime(
                 riskConfig.dryRun ? dryRunExec : activeLive,
                 riskConfig.dryRun,
@@ -1171,6 +1302,8 @@ export class BotRunner {
             const target = this.targetMap.get(trade.targetAddress.toLowerCase());
             if (!target?.enabled) return Promise.resolve();
 
+            this.orderBookWs?.subscribeAssets([trade.assetAddress || trade.conditionId]);
+
             console.log(
                 `\n[Signal] Trade détecté pour ${target.alias} sur ${trade.source} : ${trade.side} ${trade.sizeShares} parts @ ${trade.price.toFixed(3)} USDC`
             );
@@ -1219,6 +1352,50 @@ export class BotRunner {
         this.autoRedeemTimer = setTimeout(() => {
             this.reconcilePromise = this.reconcileAutoRedeem();
         }, delayMs);
+    }
+
+    private scheduleNextExitMonitor(): void {
+        if (!this.isRunning) return;
+        if (this.exitMonitorTimer !== null) {
+            clearTimeout(this.exitMonitorTimer);
+        }
+        const delayMs = this.deps.exitMonitorIntervalMs ?? 15_000;
+        this.exitMonitorTimer = setTimeout(() => {
+            this.exitMonitorPromise = this.runExitMonitorCycle();
+        }, delayMs);
+    }
+
+    private async runExitMonitorCycle(): Promise<void> {
+        if (!this.isRunning || this.isMonitoringExits) return;
+        const monitorExitsUseCase = this.monitorExitsUseCase;
+        if (!monitorExitsUseCase) return;
+
+        this.isMonitoringExits = true;
+        try {
+            const result = await monitorExitsUseCase.execute();
+            if (result.exitedCount > 0) {
+                this.botLogger?.info(
+                    "EXIT_MONITOR_EXECUTED",
+                    `${result.exitedCount} sortie(s) automatique(s) exécutée(s) (${result.checkedCount} positions vérifiées)`,
+                    {
+                        source: "TRADING",
+                        checkedCount: result.checkedCount,
+                        exitedCount: result.exitedCount,
+                        markPricesUpdatedCount: result.markPricesUpdatedCount,
+                    }
+                );
+            }
+        } catch (err: unknown) {
+            this.botLogger?.error(
+                "EXIT_MONITOR_ERROR",
+                "Erreur lors de la surveillance automatique des sorties (TP/SL/Trailing/Hybrid)",
+                err,
+                { source: "TRADING" }
+            );
+        } finally {
+            this.isMonitoringExits = false;
+            this.scheduleNextExitMonitor();
+        }
     }
 
     private async reconcileAutoRedeem(): Promise<void> {

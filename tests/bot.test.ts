@@ -546,8 +546,8 @@ Deno.test("PolymarketApiTrackerAdapter - isole le curseur par cible et conserve 
         await done;
         await tracker.stop();
 
-        // Ordre chronologique pour A (a-old puis a-new) + trade de B bien reçu
-        assertEquals(received, ["det_a-old", "det_a-new", "det_b-1"]);
+        // Round-robin équitable entre cibles (det_a-old, det_b-1, det_a-new) + ordre chronologique préservé pour A
+        assertEquals(received, ["det_a-old", "det_b-1", "det_a-new"]);
     } finally {
         globalThis.fetch = origFetch;
     }
@@ -2133,5 +2133,219 @@ Deno.test("ApiBackendClientAdapter & ApiWebSocketClientAdapter - transmettent x-
             });
         }
         await server.shutdown();
+    }
+});
+
+Deno.test("PolymarketApiTrackerAdapter - utilise limit=100, pagine sans boucle infinie (>10 trades) et alterne équitablement en round-robin", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const addrBurst = "0x1111111111111111111111111111111111111111";
+    const addrOther = "0x2222222222222222222222222222222222222222";
+    const addrLoop = "0x3333333333333333333333333333333333333333";
+
+    const makeTarget = (id: string, address: string): TargetTrader => ({
+        id,
+        address,
+        alias: id,
+        weightMultiplier: 1,
+        enabled: true,
+        stats: {
+            totalCopiedTrades: 0,
+            totalCopiedVolumeUsdc: 0,
+            realizedPnlUsdc: 0,
+            winRatePercent: 0,
+        },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+    });
+
+    const origFetch = globalThis.fetch;
+    try {
+        // 1. Capture des bursts (>10 trades) sur 2 pages + arrêt au watermark sans fetch page 3 + round-robin équitable
+        const capturedUrls: URL[] = [];
+        globalThis.fetch = (async (input: string | URL | Request) => {
+            const url = new URL(
+                typeof input === "string"
+                    ? input
+                    : input instanceof URL
+                      ? input.toString()
+                      : input.url
+            );
+            capturedUrls.push(url);
+            const user = url.searchParams.get("user");
+            const cursor = url.searchParams.get("cursor");
+
+            if (user === addrBurst) {
+                if (!cursor) {
+                    const page1 = Array.from({ length: 15 }, (_, idx) => ({
+                        id: `burst-${25 - idx}`,
+                        timestamp: nowSec + 30 - idx,
+                        side: "BUY",
+                        price: 0.5,
+                        size: 10,
+                        condition_id: `0xcond_${25 - idx}`,
+                        transaction_hash: `0xtx_${25 - idx}`,
+                    }));
+                    return new Response(
+                        JSON.stringify({
+                            data: page1,
+                            pagination: { has_more: true, next_cursor: "cursor-page-2" },
+                        }),
+                        { status: 200, headers: { "content-type": "application/json" } }
+                    );
+                }
+                if (cursor === "cursor-page-2") {
+                    const page2Fresh = Array.from({ length: 10 }, (_, idx) => ({
+                        id: `burst-${10 - idx}`,
+                        timestamp: nowSec + 15 - idx,
+                        side: "BUY",
+                        price: 0.5,
+                        size: 10,
+                        condition_id: `0xcond_${10 - idx}`,
+                        transaction_hash: `0xtx_${10 - idx}`,
+                    }));
+                    const staleItem = {
+                        id: "burst-stale",
+                        timestamp: nowSec - 60,
+                        side: "BUY",
+                        price: 0.5,
+                        size: 10,
+                        condition_id: "0xcond_stale",
+                        transaction_hash: "0xtx_stale",
+                    };
+                    return new Response(
+                        JSON.stringify({
+                            data: [...page2Fresh, staleItem],
+                            // Même avec has_more=true, la présence du trade <= watermark doit couper avant page 3
+                            pagination: { has_more: true, next_cursor: "cursor-page-3" },
+                        }),
+                        { status: 200, headers: { "content-type": "application/json" } }
+                    );
+                }
+                throw new Error("Ne devrait jamais fetcher cursor-page-3 après watermark");
+            }
+
+            return new Response(
+                JSON.stringify({
+                    data: [
+                        {
+                            id: "other-1",
+                            timestamp: nowSec + 25,
+                            side: "BUY",
+                            price: 0.6,
+                            size: 10,
+                            condition_id: "0xcond_other",
+                            transaction_hash: "0xtx_other",
+                        },
+                    ],
+                }),
+                { status: 200, headers: { "content-type": "application/json" } }
+            );
+        }) as typeof globalThis.fetch;
+
+        const tracker = new PolymarketApiTrackerAdapter("https://data-api.polymarket.com", 60_000);
+        const dispatchedIds: string[] = [];
+        let markDone!: () => void;
+        const done = new Promise<void>((resolve) => {
+            markDone = resolve;
+        });
+
+        await tracker.start(
+            [makeTarget("Burst", addrBurst), makeTarget("Other", addrOther)],
+            async (t) => {
+                dispatchedIds.push(t.id);
+                if (dispatchedIds.length === 26) markDone();
+            }
+        );
+        await done;
+        await tracker.stop();
+
+        assertEquals(capturedUrls[0]?.searchParams.get("limit"), "20");
+        assertEquals(
+            capturedUrls
+                .find((u) => u.searchParams.get("cursor") === "cursor-page-2")
+                ?.searchParams.get("limit"),
+            "100"
+        );
+        assertEquals(
+            capturedUrls.some((u) => u.searchParams.get("cursor") === "cursor-page-3"),
+            false
+        );
+        assertEquals(dispatchedIds.length, 26);
+        // Round-robin : Burst[0]=det_burst-1, puis Other[0]=det_other-1 AVANT Burst[1..24] !
+        assertEquals(dispatchedIds[0], "det_burst-1");
+        assertEquals(dispatchedIds[1], "det_other-1");
+        assertEquals(dispatchedIds[2], "det_burst-2");
+        assertEquals(dispatchedIds[25], "det_burst-25");
+
+        // 2. Garde-fou anti boucle infinie : curseur dupliqué puis dépassement maxPages
+        let duplicateCursorCalls = 0;
+        globalThis.fetch = (async () => {
+            duplicateCursorCalls++;
+            return new Response(
+                JSON.stringify({
+                    data: [
+                        {
+                            id: `dup-${duplicateCursorCalls}`,
+                            timestamp: nowSec + 50,
+                            side: "BUY",
+                            price: 0.5,
+                            size: 10,
+                            condition_id: "0xcond_dup",
+                            transaction_hash: `0xtx_dup_${duplicateCursorCalls}`,
+                        },
+                    ],
+                    pagination: { has_more: true, next_cursor: "stuck-same-cursor" },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } }
+            );
+        }) as typeof globalThis.fetch;
+
+        const loopTracker = new PolymarketApiTrackerAdapter(
+            "https://data-api.polymarket.com",
+            60_000,
+            0,
+            1,
+            {
+                maxPages: 3,
+            }
+        );
+        await loopTracker.start([makeTarget("Loop", addrLoop)], async () => {});
+        await loopTracker.stop();
+        assertEquals(duplicateCursorCalls, 2); // page 1 sans cursor + page 2 avec "stuck-same-cursor", puis arrêt immédiat
+
+        let uniqueCursorCalls = 0;
+        globalThis.fetch = (async () => {
+            uniqueCursorCalls++;
+            return new Response(
+                JSON.stringify({
+                    data: [
+                        {
+                            id: `uniq-${uniqueCursorCalls}`,
+                            timestamp: nowSec + 60,
+                            side: "BUY",
+                            price: 0.5,
+                            size: 10,
+                            condition_id: "0xcond_uniq",
+                            transaction_hash: `0xtx_uniq_${uniqueCursorCalls}`,
+                        },
+                    ],
+                    pagination: { has_more: true, next_cursor: `cursor-${uniqueCursorCalls}` },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } }
+            );
+        }) as typeof globalThis.fetch;
+
+        const boundedTracker = new PolymarketApiTrackerAdapter(
+            "https://data-api.polymarket.com",
+            60_000,
+            0,
+            1,
+            { maxPages: 3 }
+        );
+        await boundedTracker.start([makeTarget("Bounded", addrLoop)], async () => {});
+        await boundedTracker.stop();
+        assertEquals(uniqueCursorCalls, 3);
+    } finally {
+        globalThis.fetch = origFetch;
     }
 });

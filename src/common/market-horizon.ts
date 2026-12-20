@@ -1,52 +1,6 @@
-import type { RiskConfig, TargetTrader } from "@lotso-trading/shared";
-
-const MS_PER_DAY = 86_400_000;
 const POSITIVE_CACHE_TTL_MS = 6 * 3600_000;
 const NEGATIVE_CACHE_TTL_MS = 2 * 60_000;
 const MAX_CACHE_ENTRIES = 5000;
-
-export type RiskConfigWithHorizon = RiskConfig & { maxResolutionDays?: number };
-export type TargetWithHorizon = Partial<TargetTrader> & { maxResolutionDays?: number | null };
-
-/**
- * Résout la limite maximale de jours avant résolution pour une cible (ou 0 si illimité).
- */
-export function resolveEffectiveMaxResolutionDays(
-    riskConfig: RiskConfigWithHorizon,
-    target?: TargetWithHorizon | null
-): number {
-    const raw =
-        target?.maxResolutionDays !== undefined && target.maxResolutionDays !== null
-            ? target.maxResolutionDays
-            : (riskConfig.maxResolutionDays ?? 0);
-    const num = Number(raw);
-    return Number.isFinite(num) && num > 0 ? num : 0;
-}
-
-/**
- * Évalue si la date de résolution d'un marché respecte la fenêtre maximale configurée.
- */
-export function evaluateResolutionHorizon(
-    endDate: string | undefined,
-    maxResolutionDays: number,
-    nowMs = Date.now()
-): { readonly isValid: true } | { readonly isValid: false; readonly reason: string } {
-    if (maxResolutionDays <= 0 || !endDate) {
-        return { isValid: true };
-    }
-    const endMs = Date.parse(endDate);
-    if (!Number.isFinite(endMs)) {
-        return { isValid: true };
-    }
-    const daysRemaining = (endMs - nowMs) / MS_PER_DAY;
-    if (daysRemaining > maxResolutionDays) {
-        return {
-            isValid: false,
-            reason: `HORIZON_TROP_LOINTAIN (Fin dans ${daysRemaining.toFixed(1)}j > Max: ${maxResolutionDays}j [${endDate.slice(0, 10)}])`,
-        };
-    }
-    return { isValid: true };
-}
 
 interface CacheEntry {
     readonly endDate: string | undefined;
