@@ -9,6 +9,7 @@ import {
 import { AutoRedeemUseCase } from "../application/use-cases/auto-redeem.use-case.ts";
 import { ReplicateTradeUseCase } from "../application/use-cases/replicate-trade.use-case.ts";
 import { SettlePositionsUseCase } from "../application/use-cases/settle-positions.use-case.ts";
+import { SyncWhaleSnapshotsUseCase } from "../application/use-cases/sync-whale-snapshots.use-case.ts";
 import { BotLogger, type BotLogTransport } from "../common/bot-logger.ts";
 import { type BotBootstrapConfig, loadBotBootstrapConfig } from "../config/bot.config.ts";
 import type { IApiClientPort } from "../domain/ports/api-client.port.ts";
@@ -314,6 +315,7 @@ export class BotRunner {
     private replicateUseCase: ReplicateTradeUseCase | null = null;
     private autoRedeemUseCase: AutoRedeemUseCase | null = null;
     private settlePositionsUseCase: SettlePositionsUseCase | null = null;
+    private syncWhaleSnapshotsUseCase: SyncWhaleSnapshotsUseCase | null = null;
     private onTradeCallback: OnTradeCallback | null = null;
     private botVersion = "1.0.0";
 
@@ -464,6 +466,11 @@ export class BotRunner {
                 () => this.currentRiskConfig?.dryRun === false
             );
             this.settlePositionsUseCase = settlePositionsUseCase;
+
+            this.syncWhaleSnapshotsUseCase = new SyncWhaleSnapshotsUseCase(
+                apiClient,
+                runtimeConfig.polymarketDataApiUrl
+            );
 
             const heartbeatSynced = await this.fetchWithBackoff(
                 "synchronisation du heartbeat initial",
@@ -1056,6 +1063,9 @@ export class BotRunner {
                 this.replicateUseCase?.setClobApiUrl(nextRuntime.polymarketClobApiUrl);
                 this.dryRunExecutor = this.buildDryRunExecutor(nextRuntime, apiClient, riskConfig);
             }
+            if (nextRuntime.polymarketDataApiUrl !== prevRuntime.polymarketDataApiUrl) {
+                this.syncWhaleSnapshotsUseCase?.setDataApiUrl(nextRuntime.polymarketDataApiUrl);
+            }
 
             const dryRunExec =
                 this.dryRunExecutor ?? this.buildDryRunExecutor(nextRuntime, apiClient, riskConfig);
@@ -1228,6 +1238,13 @@ export class BotRunner {
                 await this.syncTargets(apiClient);
             }
             await settlePositionsUseCase.execute();
+            void this.syncWhaleSnapshotsUseCase?.execute().catch((err: unknown) => {
+                this.botLogger?.warn(
+                    "WHALE_SNAPSHOTS_SYNC_FAILED",
+                    "Échec non bloquant de synchronisation des snapshots officiels Polymarket",
+                    { error: err instanceof Error ? err.message : String(err) }
+                );
+            });
             const cfg = await apiClient.getBotConfig();
             if (cfg.autoRedeemEnabled) {
                 await autoRedeemUseCase.redeemAllPending();

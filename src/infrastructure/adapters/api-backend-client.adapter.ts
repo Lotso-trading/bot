@@ -11,6 +11,7 @@ import {
     type UnresolvedWhaleTradeMarket,
     type WhaleTradeRecord,
 } from "@lotso-trading/shared";
+import type { WhaleSnapshotPayloadItem } from "../../application/use-cases/sync-whale-snapshots.use-case.ts";
 import { BotHmacSigner } from "../../common/bot-hmac.ts";
 import { type FetchJsonOptions, fetchJson } from "../../common/http-client.ts";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
@@ -479,6 +480,25 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         } catch (err: unknown) {
             console.warn("[ApiClient] Erreur synchronisation résolutions des baleines:", err);
             return { updatedCount: 0 };
+        }
+    }
+
+    async recordWhaleSnapshots(payload: {
+        items: WhaleSnapshotPayloadItem[];
+    }): Promise<{ upsertedCount: number; modifiedCount: number }> {
+        try {
+            const res = await this.fetchSignedJson<{
+                success: boolean;
+                data?: { upsertedCount: number; modifiedCount: number };
+            }>(`${this.normalizedBaseUrl}/api/whale-trades/snapshots`, {
+                method: "POST",
+                body: payload,
+                timeoutMs: 10000,
+            });
+            return res?.data ?? { upsertedCount: 0, modifiedCount: 0 };
+        } catch (err: unknown) {
+            console.warn("[ApiClient] Erreur enregistrement snapshots officiels baleines:", err);
+            return { upsertedCount: 0, modifiedCount: 0 };
         }
     }
 }
