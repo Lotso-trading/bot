@@ -1,3 +1,25 @@
+## [1.2.0](https://github.com/Lotso-trading/bot/compare/v1.1.0...v1.2.0) (2026-12-11)
+
+### ✨ Features
+
+* **bot:** load Polymarket/RPC/Discord config from API DB with hot-reload and global error logging ([200d136](https://github.com/Lotso-trading/bot/commit/200d136becdfab81aacbcca3d1fc976e813ea1c2))
+* **bot:** support per-whale slippage, cooldown, exit strategy, simu mode and notification rules ([bafe04a](https://github.com/Lotso-trading/bot/commit/bafe04a6a874500126bfe3f05a019b19231b3545))
+* **bot:** switch to minimal bootstrap env, HMAC signing and structured remote BotLogger ([e0ed541](https://github.com/Lotso-trading/bot/commit/e0ed5411efbcf6d80d670530bfd2188be7ac7d86))
+* **dryrun:** implement slippage checks with max limits in DryRunExecutorAdapter ([fec3505](https://github.com/Lotso-trading/bot/commit/fec3505fbeb0e069cd524ea0a731836ff05ba712))
+
+### 🐛 Bug Fixes
+
+* **bot:** address final whole-branch review findings ([05dcca1](https://github.com/Lotso-trading/bot/commit/05dcca1eb71498d5a7f6a9137b364d5c1a16a478))
+
+### ♻️ Code Refactoring
+
+* **release:** update prepareCmd to handle version and build fields ([4d8f178](https://github.com/Lotso-trading/bot/commit/4d8f1789015c35b1a0cbe232c78c1ee7065a3974))
+
+### 📦 Dependencies
+
+* **deps:** update @lotso-trading/shared and @polymarket/client dependencies ([53c9608](https://github.com/Lotso-trading/bot/commit/53c96085b08485be7d0a8825d4f2de65f89461ba))
+* **deps:** update @lotso-trading/shared to v1.2.0 ([8ccd352](https://github.com/Lotso-trading/bot/commit/8ccd352267844a96a47a63f44f3c2d92f649c2b1))
+
 ## [1.1.0](https://github.com/Lotso-trading/bot/compare/v1.0.1...v1.1.0) (2026-12-06)
 
 ### ✨ Features
