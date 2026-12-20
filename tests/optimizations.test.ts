@@ -4,14 +4,26 @@ import {
     type DetectedTrade,
     type ExecutedTrade,
     type OpenPosition,
+    type RiskConfig,
     type TargetTrader,
 } from "@lotso-trading/shared";
 import { OrderPostStatus } from "@polymarket/client";
+import { EvaluateTradeUseCase } from "../src/application/use-cases/evaluate-trade.use-case.ts";
 import { ReplicateTradeUseCase } from "../src/application/use-cases/replicate-trade.use-case.ts";
 import { SettlePositionsUseCase } from "../src/application/use-cases/settle-positions.use-case.ts";
 import { mapWithConcurrency } from "../src/common/async-pool.ts";
 import { fetchJson } from "../src/common/http-client.ts";
+import {
+    evaluateResolutionHorizon,
+    MarketHorizonResolver,
+    resolveEffectiveMaxResolutionDays,
+} from "../src/common/market-horizon.ts";
 import { polygonChain } from "../src/common/polygon-chain.ts";
+import {
+    DEFAULT_MAX_NEGATIVE_SLIPPAGE_PERCENT,
+    evaluateBuyNegativeSlippage,
+    resolveEffectiveMaxNegativeSlippagePercent,
+} from "../src/common/slippage-guard.ts";
 import type { IApiClientPort } from "../src/domain/ports/api-client.port.ts";
 import type { ExecutionOptions, IExecutorPort } from "../src/domain/ports/executor.port.ts";
 import type { INotifierPort } from "../src/domain/ports/notifier.port.ts";
@@ -610,4 +622,353 @@ Deno.test("ReplicateTradeUseCase - throttle TAILLE_SOUS_MINIMUM dans trades tout
     assertEquals(recordedSignals, ["dt-min-1", "dt-min-2"]);
     assertEquals(recordedTrades.length, 1);
     assertEquals(recordedTrades[0]?.rejectionReason?.includes("TAILLE_SOUS_MINIMUM"), true);
+});
+
+Deno.test("market-horizon - resolveEffectiveMaxResolutionDays & evaluateResolutionHorizon filtrent les marchés lointains", () => {
+    const nowMs = Date.parse("2026-12-14T18:00:00Z");
+
+    // Global=14, cible=null -> fallback 14 ; cible=5 -> surcharge 5 ; <=0 -> illimité
+    assertEquals(
+        resolveEffectiveMaxResolutionDays({
+            ...DEFAULT_RISK_CONFIG,
+            maxResolutionDays: 14,
+        } as never),
+        14
+    );
+    assertEquals(
+        resolveEffectiveMaxResolutionDays(
+            { ...DEFAULT_RISK_CONFIG, maxResolutionDays: 14 } as never,
+            { maxResolutionDays: null }
+        ),
+        14
+    );
+    assertEquals(
+        resolveEffectiveMaxResolutionDays(
+            { ...DEFAULT_RISK_CONFIG, maxResolutionDays: 14 } as never,
+            { maxResolutionDays: 5 }
+        ),
+        5
+    );
+    assertEquals(resolveEffectiveMaxResolutionDays(DEFAULT_RISK_CONFIG), 0);
+
+    // 2027-01-15 dépasse 14 jours
+    const far = evaluateResolutionHorizon("2027-01-15T00:00:00Z", 14, nowMs);
+    assertEquals(far.isValid, false);
+    if (!far.isValid) {
+        assertEquals(far.reason.startsWith("HORIZON_TROP_LOINTAIN"), true);
+    }
+
+    // +3 jours respecte 5 jours, et maxResolutionDays=0 accepte tout
+    assertEquals(evaluateResolutionHorizon("2026-12-17T18:00:00Z", 5, nowMs).isValid, true);
+    assertEquals(evaluateResolutionHorizon("2028-11-05T00:00:00Z", 0, nowMs).isValid, true);
+});
+
+Deno.test("MarketHorizonResolver - résout CLOB puis Gamma, met en cache et invalide sur setClobApiUrl", async () => {
+    const origFetch = globalThis.fetch;
+    let fetchCount = 0;
+
+    try {
+        const cidClob = "0x1111111111111111111111111111111111111111111111111111111111111111";
+        const cidGamma = "0x2222222222222222222222222222222222222222222222222222222222222222";
+
+        globalThis.fetch = (async (url: string | URL | Request) => {
+            fetchCount++;
+            const u = String(url);
+            if (u.includes(`/markets/${cidClob}`)) {
+                return new Response(JSON.stringify({ end_date_iso: "2026-12-18T23:59:59Z" }), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                });
+            }
+            if (u.includes(`/markets/${cidGamma}`)) {
+                return new Response("Not Found", { status: 404 });
+            }
+            if (u.includes(`condition_ids=${cidGamma}`)) {
+                return new Response(
+                    JSON.stringify([{ conditionId: cidGamma, endDate: "2027-06-01T00:00:00Z" }]),
+                    { status: 200, headers: { "content-type": "application/json" } }
+                );
+            }
+            return new Response("Not Found", { status: 404 });
+        }) as typeof globalThis.fetch;
+
+        const resolver = new MarketHorizonResolver("https://clob.test", "https://gamma.test");
+
+        const d1 = await resolver.resolveEndDate(cidClob);
+        assertEquals(d1, "2026-12-18T23:59:59Z");
+        assertEquals(fetchCount, 1);
+
+        // Hit cache
+        const d1Cached = await resolver.resolveEndDate(cidClob);
+        assertEquals(d1Cached, "2026-12-18T23:59:59Z");
+        assertEquals(fetchCount, 1);
+
+        // Fallback Gamma
+        const d2 = await resolver.resolveEndDate(cidGamma);
+        assertEquals(d2, "2027-06-01T00:00:00Z");
+        assertEquals(fetchCount, 3);
+
+        // setClobApiUrl vide le cache
+        resolver.setClobApiUrl("https://clob2.test");
+        await resolver.resolveEndDate(cidClob);
+        assertEquals(fetchCount, 4);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+Deno.test("ReplicateTradeUseCase - résout endDate manquant, rejette HORIZON_TROP_LOINTAIN (RISK_LIMITS) et accepte les marchés courts", async () => {
+    const origFetch = globalThis.fetch;
+    const recordedTrades: ExecutedTrade[] = [];
+    let buyCount = 0;
+
+    const cidFar = "0x3333333333333333333333333333333333333333333333333333333333333333";
+    const cidFast = "0x4444444444444444444444444444444444444444444444444444444444444444";
+    const fastEndIso = new Date(Date.now() + 2 * 86_400_000).toISOString();
+
+    try {
+        globalThis.fetch = (async (url: string | URL | Request) => {
+            const u = String(url);
+            if (u.includes(cidFar)) {
+                return new Response(JSON.stringify({ end_date_iso: "2028-11-03T00:00:00Z" }), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                });
+            }
+            return new Response(JSON.stringify({ end_date_iso: fastEndIso }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            });
+        }) as typeof globalThis.fetch;
+
+        const apiClient: IApiClientPort = {
+            getActiveTargets: () => Promise.resolve([]),
+            getBotConfig: () =>
+                Promise.resolve({
+                    ...DEFAULT_RISK_CONFIG,
+                    isBotRunning: true,
+                    dryRun: true,
+                    balancePercentPerTrade: 0.05,
+                    minTradeSizeUsdc: 2,
+                    minCashReserveUsdc: 5,
+                    simulatedBalanceUsdc: 500,
+                    maxAllocatedCapitalUsdc: 0,
+                    buyCooldownSeconds: 0,
+                    maxResolutionDays: 14,
+                } as typeof DEFAULT_RISK_CONFIG),
+            getOpenPosition: () => Promise.resolve(null),
+            getAllOpenPositions: () => Promise.resolve([]),
+            getMetrics: () => Promise.resolve({ realizedPnlUsdc: 0, availableCashUsdc: 500 }),
+            recordTrade: (trade) => {
+                recordedTrades.push(trade);
+                return Promise.resolve(trade);
+            },
+            recordWhaleTrade: (signal) => Promise.resolve(signal),
+            sendHeartbeat: () => Promise.resolve(),
+            sendShutdown: () => Promise.resolve(),
+        };
+
+        const executor: IExecutorPort = {
+            executeBuy: (trade, sizeUsdc) => {
+                buyCount++;
+                return Promise.resolve({
+                    id: `exec-${buyCount}`,
+                    detectedTradeId: trade.id,
+                    targetAddress: trade.targetAddress,
+                    marketSlug: trade.marketSlug,
+                    marketQuestion: trade.marketQuestion,
+                    conditionId: trade.conditionId,
+                    assetAddress: trade.assetAddress,
+                    outcomeLabel: trade.outcomeLabel,
+                    side: "BUY",
+                    targetPrice: trade.price,
+                    executedPrice: trade.price,
+                    slippagePercent: 0,
+                    shares: sizeUsdc / trade.price,
+                    costUsdc: sizeUsdc,
+                    status: "FILLED",
+                    executedAt: Date.now(),
+                    isDryRun: true,
+                });
+            },
+            executeSell: () => Promise.reject(new Error("unused")),
+            getAvailableBalanceUsdc: () => Promise.resolve(500),
+            getCurrentBestPrice: () => Promise.resolve(0.5),
+        };
+
+        const notifier: INotifierPort = {
+            sendBuyAlert: () => Promise.resolve(),
+            sendSellAlert: () => Promise.resolve(),
+            sendRejectionAlert: () => Promise.resolve(),
+            sendErrorAlert: () => Promise.resolve(),
+        };
+
+        const resolver = new MarketHorizonResolver("https://clob.test", "https://gamma.test");
+        const useCase = new ReplicateTradeUseCase(apiClient, executor, notifier, undefined, {
+            horizonResolver: resolver,
+        });
+        const target = { ...makeTarget(), maxResolutionDays: 7 } as TargetTrader;
+
+        // 1. Marché 2028 sans endDate dans le signal -> résolu via CLOB puis rejeté (+ throttling)
+        await useCase.execute(
+            makeTrade({ id: "dt-far-1", conditionId: cidFar, endDate: undefined }),
+            target
+        );
+        await useCase.execute(
+            makeTrade({ id: "dt-far-2", conditionId: cidFar, endDate: undefined }),
+            target
+        );
+
+        assertEquals(buyCount, 0);
+        assertEquals(recordedTrades.length, 1);
+        assertEquals(recordedTrades[0]?.status, "REJECTED");
+        assertEquals(recordedTrades[0]?.rejectionCategory, "RISK_LIMITS");
+        assertEquals(recordedTrades[0]?.rejectionReason?.startsWith("HORIZON_TROP_LOINTAIN"), true);
+
+        // 2. Marché court (+2 jours <= 7j) -> accepté et exécuté
+        await useCase.execute(
+            makeTrade({ id: "dt-fast-1", conditionId: cidFast, endDate: undefined }),
+            target
+        );
+        assertEquals(buyCount, 1);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+Deno.test("SlippageGuard - EvaluateTradeUseCase bloque le slippage négatif excessif sur BUY mais tolère une légère amélioration et les SELL plus hauts", () => {
+    assertEquals(
+        resolveEffectiveMaxNegativeSlippagePercent(DEFAULT_RISK_CONFIG),
+        DEFAULT_MAX_NEGATIVE_SLIPPAGE_PERCENT
+    );
+    assertEquals(
+        resolveEffectiveMaxNegativeSlippagePercent(
+            { ...DEFAULT_RISK_CONFIG, maxNegativeSlippagePercent: 4 } as RiskConfig & {
+                maxNegativeSlippagePercent: number;
+            },
+            { maxNegativeSlippagePercent: 8 } as Partial<TargetTrader> & {
+                maxNegativeSlippagePercent: number;
+            }
+        ),
+        8
+    );
+
+    const evaluator = new EvaluateTradeUseCase();
+    const cfg = {
+        ...DEFAULT_RISK_CONFIG,
+        maxSlippagePercent: 3.0,
+        minPrice: 0.05,
+        maxPrice: 0.95,
+    };
+
+    const buyTrade = makeTrade({ id: "neg-buy-1", side: "BUY", price: 0.5 });
+
+    // Légère amélioration (-4% >= -5%) -> acceptée
+    const mildDrop = evaluator.evaluate(buyTrade, 0.48, cfg);
+    assertEquals(mildDrop.isValid, true);
+
+    // Chute exacte à -5% -> tolérée (borne incluse)
+    const exactBoundary = evaluator.evaluate(buyTrade, 0.475, cfg);
+    assertEquals(exactBoundary.isValid, true);
+
+    // Chute brutale (-10% < -5%) -> rejetée (falling knife)
+    const crashDrop = evaluator.evaluate(buyTrade, 0.45, cfg);
+    assertEquals(crashDrop.isValid, false);
+    if (!crashDrop.isValid) {
+        assertEquals(crashDrop.reason.startsWith("SLIPPAGE_EXCESSIF_NEGATIF"), true);
+    }
+
+    // Surcharge baleine plus stricte (2%) -> -4% rejeté
+    const strictWhale = { ...makeTarget(), maxNegativeSlippagePercent: 2 } as TargetTrader;
+    const whaleStrictReject = evaluator.evaluate(buyTrade, 0.48, cfg, strictWhale);
+    assertEquals(whaleStrictReject.isValid, false);
+
+    // SELL avec bid plus élevé que la baleine (0.50 -> 0.70) : gain favorable au vendeur, jamais bloqué
+    const sellTrade = makeTrade({ id: "neg-sell-1", side: "SELL", price: 0.5 });
+    const higherBidSell = evaluator.evaluate(sellTrade, 0.7, cfg);
+    assertEquals(higherBidSell.isValid, true);
+
+    // Helper unitaire direct avec >=100 désactivant la borne basse
+    assertEquals(evaluateBuyNegativeSlippage(0.1, 0.5, 100).isValid, true);
+});
+
+Deno.test("SlippageGuard - DryRunExecutorAdapter et ReplicateTradeUseCase rejettent en catégorie SLIPPAGE si slippage négatif excessif", async () => {
+    const dryExecutor = new DryRunExecutorAdapter("https://clob.polymarket.com", 1000);
+    await assertRejects(
+        () =>
+            dryExecutor.executeBuy(makeTrade({ price: 0.5 }), 10, {
+                currentMarketPrice: 0.4, // -20% < -5%
+                targetPrice: 0.5,
+                maxSlippagePercent: 3,
+                maxNegativeSlippagePercent: 5,
+            }),
+        Error,
+        "CLOB_REJECTION"
+    );
+
+    const mildDry = await dryExecutor.executeBuy(makeTrade({ price: 0.5 }), 10, {
+        currentMarketPrice: 0.48, // -4% >= -5%
+        targetPrice: 0.5,
+        maxSlippagePercent: 3,
+        maxNegativeSlippagePercent: 5,
+    });
+    assertEquals(mildDry.status, "FILLED");
+
+    const recordedTrades: ExecutedTrade[] = [];
+    let buyCalled = 0;
+    const apiClient: IApiClientPort = {
+        getActiveTargets: () => Promise.resolve([]),
+        getBotConfig: () =>
+            Promise.resolve({
+                ...DEFAULT_RISK_CONFIG,
+                isBotRunning: true,
+                dryRun: true,
+                simulatedBalanceUsdc: 500,
+                maxCapPerTradeUsdc: 10,
+                maxExposurePerMarketUsdc: 10,
+                maxSlippagePercent: 3,
+                minPrice: 0.05,
+                maxPrice: 0.95,
+            }),
+        getOpenPosition: () => Promise.resolve(null),
+        getAllOpenPositions: () => Promise.resolve([]),
+        getMetrics: () =>
+            Promise.resolve({
+                realizedPnlUsdc: 0,
+                dailyRealizedPnlUsdc: 0,
+                peakRealizedPnlUsdc: 0,
+            }),
+        hasExecutedTrade: () => Promise.resolve(false),
+        recordTrade: (t) => {
+            recordedTrades.push(t);
+            return Promise.resolve(t);
+        },
+        recordWhaleTrade: () => Promise.resolve(null),
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+    const executor: IExecutorPort = {
+        executeBuy: () => {
+            buyCalled++;
+            return Promise.reject(new Error("ne devrait pas être appelé"));
+        },
+        executeSell: () => Promise.reject(new Error("unused")),
+        getAvailableBalanceUsdc: () => Promise.resolve(500),
+        getCurrentBestPrice: () => Promise.resolve(0.42), // -16% vs 0.50
+    };
+    const notifier: INotifierPort = {
+        sendBuyAlert: () => Promise.resolve(),
+        sendSellAlert: () => Promise.resolve(),
+        sendRejectionAlert: () => Promise.resolve(),
+        sendErrorAlert: () => Promise.resolve(),
+    };
+
+    const useCase = new ReplicateTradeUseCase(apiClient, executor, notifier);
+    await useCase.execute(makeTrade({ id: "dt-neg-knife", price: 0.5 }), makeTarget());
+
+    assertEquals(buyCalled, 0);
+    assertEquals(recordedTrades.length, 1);
+    assertEquals(recordedTrades[0]?.status, "REJECTED");
+    assertEquals(recordedTrades[0]?.rejectionCategory, "SLIPPAGE");
+    assertEquals(recordedTrades[0]?.rejectionReason?.startsWith("SLIPPAGE_EXCESSIF_NEGATIF"), true);
 });

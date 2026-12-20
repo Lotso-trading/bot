@@ -9,6 +9,7 @@ import {
 import { AutoRedeemUseCase } from "../application/use-cases/auto-redeem.use-case.ts";
 import { ReplicateTradeUseCase } from "../application/use-cases/replicate-trade.use-case.ts";
 import { SettlePositionsUseCase } from "../application/use-cases/settle-positions.use-case.ts";
+import { SyncWhaleSnapshotsUseCase } from "../application/use-cases/sync-whale-snapshots.use-case.ts";
 import { BotLogger, type BotLogTransport } from "../common/bot-logger.ts";
 import { type BotBootstrapConfig, loadBotBootstrapConfig } from "../config/bot.config.ts";
 import type { IApiClientPort } from "../domain/ports/api-client.port.ts";
@@ -42,6 +43,24 @@ export interface ApiWebSocketClientLike {
     onSystemConfigChange(callback: SystemConfigChangeCallback): () => void;
     onPositionClosed(callback: PositionClosedCallback): () => void;
     onCheckResolutionsRequested(callback: CheckResolutionsCallback): () => void;
+}
+
+/**
+ * Compare deux RiskConfig en ignorant `isBotOnline` (état purement dashboard)
+ * afin d'éviter de recharger et logger `RISK_CONFIG_RELOADED` sur des doublons WS.
+ */
+export function areEffectiveRiskConfigsEqual(prev: RiskConfig | null, next: RiskConfig): boolean {
+    if (!prev) return false;
+    const prevRec = prev as unknown as Record<string, unknown>;
+    const nextRec = next as unknown as Record<string, unknown>;
+    const keys = new Set([...Object.keys(prevRec), ...Object.keys(nextRec)]);
+    for (const key of keys) {
+        if (key === "isBotOnline") continue;
+        if (!Object.is(prevRec[key], nextRec[key])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 export interface BotRunnerBackoffOptions {
@@ -296,6 +315,7 @@ export class BotRunner {
     private replicateUseCase: ReplicateTradeUseCase | null = null;
     private autoRedeemUseCase: AutoRedeemUseCase | null = null;
     private settlePositionsUseCase: SettlePositionsUseCase | null = null;
+    private syncWhaleSnapshotsUseCase: SyncWhaleSnapshotsUseCase | null = null;
     private onTradeCallback: OnTradeCallback | null = null;
     private botVersion = "1.0.0";
 
@@ -423,7 +443,8 @@ export class BotRunner {
                 apiClient,
                 liveResolution.executor,
                 notifier,
-                dryRunExecutor
+                dryRunExecutor,
+                { clobApiUrl: runtimeConfig.polymarketClobApiUrl }
             );
             this.replicateUseCase = replicateUseCase;
 
@@ -445,6 +466,11 @@ export class BotRunner {
                 () => this.currentRiskConfig?.dryRun === false
             );
             this.settlePositionsUseCase = settlePositionsUseCase;
+
+            this.syncWhaleSnapshotsUseCase = new SyncWhaleSnapshotsUseCase(
+                apiClient,
+                runtimeConfig.polymarketDataApiUrl
+            );
 
             const heartbeatSynced = await this.fetchWithBackoff(
                 "synchronisation du heartbeat initial",
@@ -934,6 +960,17 @@ export class BotRunner {
         const prevConfig = this.currentRiskConfig;
         const prevDryRun = prevConfig?.dryRun ?? true;
         const nextDryRun = updatedConfig.dryRun;
+        const dryRunChanged = prevDryRun !== nextDryRun;
+        const alreadyUsingLiveExecutor =
+            !nextDryRun && (this.hasValidLiveExecutor || !hasValidPrivateKey(runtimeConfig));
+
+        if (
+            areEffectiveRiskConfigsEqual(prevConfig, updatedConfig) &&
+            !dryRunChanged &&
+            (nextDryRun || alreadyUsingLiveExecutor)
+        ) {
+            return;
+        }
 
         try {
             if (nextDryRun) {
@@ -974,7 +1011,9 @@ export class BotRunner {
                 apiClient.setCachedBotConfig?.(updatedConfig, true);
             }
 
-            await this.syncLiveHeartbeat(prevDryRun !== nextDryRun);
+            if (dryRunChanged) {
+                await this.syncLiveHeartbeat(true);
+            }
 
             botLogger.info("RISK_CONFIG_RELOADED", "Configuration RiskConfig rechargée à chaud", {
                 previousDryRun: prevDryRun,
@@ -1021,7 +1060,11 @@ export class BotRunner {
 
             if (nextRuntime.polymarketClobApiUrl !== prevRuntime.polymarketClobApiUrl) {
                 this.settlePositionsUseCase?.setClobApiUrl(nextRuntime.polymarketClobApiUrl);
+                this.replicateUseCase?.setClobApiUrl(nextRuntime.polymarketClobApiUrl);
                 this.dryRunExecutor = this.buildDryRunExecutor(nextRuntime, apiClient, riskConfig);
+            }
+            if (nextRuntime.polymarketDataApiUrl !== prevRuntime.polymarketDataApiUrl) {
+                this.syncWhaleSnapshotsUseCase?.setDataApiUrl(nextRuntime.polymarketDataApiUrl);
             }
 
             const dryRunExec =
@@ -1195,6 +1238,13 @@ export class BotRunner {
                 await this.syncTargets(apiClient);
             }
             await settlePositionsUseCase.execute();
+            void this.syncWhaleSnapshotsUseCase?.execute().catch((err: unknown) => {
+                this.botLogger?.warn(
+                    "WHALE_SNAPSHOTS_SYNC_FAILED",
+                    "Échec non bloquant de synchronisation des snapshots officiels Polymarket",
+                    { error: err instanceof Error ? err.message : String(err) }
+                );
+            });
             const cfg = await apiClient.getBotConfig();
             if (cfg.autoRedeemEnabled) {
                 await autoRedeemUseCase.redeemAllPending();

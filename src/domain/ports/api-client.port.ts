@@ -11,6 +11,8 @@ import type {
     WhaleTradeRecord,
 } from "@lotso-trading/shared";
 
+import type { WhaleSnapshotPayloadItem } from "../../application/use-cases/sync-whale-snapshots.use-case.ts";
+
 export interface IApiClientPort {
     getActiveTargets(): Promise<TargetTrader[]>;
     getBotConfig(): Promise<RiskConfig>;
@@ -32,6 +34,9 @@ export interface IApiClientPort {
     syncWhaleTradeResolutions?(
         payload: BatchWhaleTradeResolutionsInput
     ): Promise<{ updatedCount: number }>;
+    recordWhaleSnapshots?(payload: {
+        items: WhaleSnapshotPayloadItem[];
+    }): Promise<{ upsertedCount: number; modifiedCount: number }>;
     getUnredeemedWinningPositions?(isDryRun?: boolean): Promise<OpenPosition[]>;
     recordPositionRedeemed?(
         conditionId: string,

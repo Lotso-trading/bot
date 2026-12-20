@@ -15,7 +15,27 @@ import {
     type WhaleTradeBotAction,
     type WhaleTradeRecord,
 } from "@lotso-trading/shared";
+import {
+    MarketHorizonResolver,
+    type RiskConfigWithHorizon,
+    resolveEffectiveMaxResolutionDays,
+    type TargetWithHorizon,
+} from "../../common/market-horizon.ts";
 import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
+import {
+    evaluateOrderBookSpread,
+    floorPriceToTick,
+    MIN_POLYMARKET_ORDER_USDC,
+    type OrderBookSnapshot,
+    walkOrderBookForBuy,
+    walkOrderBookForSell,
+} from "../../common/orderbook-slippage.ts";
+import {
+    type RiskConfigWithSlippageGuard,
+    resolveBotRejectionCategory,
+    resolveEffectiveMaxNegativeSlippagePercent,
+    type TargetWithSlippageGuard,
+} from "../../common/slippage-guard.ts";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
 import type { IExecutorPort } from "../../domain/ports/executor.port.ts";
 import type { INotifierPort } from "../../domain/ports/notifier.port.ts";
@@ -44,6 +64,9 @@ export class ReplicateTradeUseCase {
         "TAILLE_SOUS_MINIMUM",
         "EXPOSITION_MAX_BALEINE_ATTEINTE",
         "EXPOSITION_MAX_MARCHE_ATTEINTE",
+        "HORIZON_TROP_LOINTAIN",
+        "SPREAD_EXCESSIF",
+        "LIQUIDITE_INSUFFISANTE_SOUS_SLIPPAGE",
     ];
     private maxObservedCooldownMs = 0;
     private lastKnownEffectiveBalanceLive: number | undefined;
@@ -52,15 +75,28 @@ export class ReplicateTradeUseCase {
     private buyQueue: Promise<unknown> = Promise.resolve();
     private liveExecutor: IExecutorPort;
     private dryRunExecutor: IExecutorPort;
+    private readonly horizonResolver: MarketHorizonResolver;
 
     constructor(
         private readonly apiClient: IApiClientPort,
         liveExecutor: IExecutorPort,
         private readonly notifier: INotifierPort,
-        dryRunExecutor?: IExecutorPort
+        dryRunExecutor?: IExecutorPort,
+        options?: {
+            clobApiUrl?: string;
+            gammaApiUrl?: string;
+            horizonResolver?: MarketHorizonResolver;
+        }
     ) {
         this.liveExecutor = liveExecutor;
         this.dryRunExecutor = dryRunExecutor ?? liveExecutor;
+        this.horizonResolver =
+            options?.horizonResolver ??
+            new MarketHorizonResolver(options?.clobApiUrl, options?.gammaApiUrl);
+    }
+
+    setClobApiUrl(clobApiUrl: string): void {
+        this.horizonResolver.setClobApiUrl(clobApiUrl);
     }
 
     setExecutors(liveExecutor: IExecutorPort, dryRunExecutor?: IExecutorPort): void {
@@ -170,8 +206,28 @@ export class ReplicateTradeUseCase {
 
             const targetExecutor = this.getExecutorForTarget(isTargetDryRun);
             const sellPriceTokenId = exitDecision.position.assetAddress || trade.conditionId;
+            const sellOrderBook: OrderBookSnapshot | null = targetExecutor.getOrderBookSnapshot
+                ? await targetExecutor.getOrderBookSnapshot(sellPriceTokenId)
+                : null;
+            const bestBidFromBook = sellOrderBook?.bids[0]?.price ?? null;
             const currentPrice =
-                (await targetExecutor.getCurrentBestPrice(sellPriceTokenId, "SELL")) ?? trade.price;
+                bestBidFromBook ??
+                (await targetExecutor.getCurrentBestPrice(sellPriceTokenId, "SELL")) ??
+                trade.price;
+
+            if (sellOrderBook && sellOrderBook.bids.length > 0) {
+                const minSellPrice = currentPrice * (1 - effectiveRules.maxSlippagePercent / 100);
+                const sellWalk = walkOrderBookForSell(
+                    sellOrderBook,
+                    exitDecision.sharesToSell,
+                    minSellPrice
+                );
+                if (sellWalk.isPartial) {
+                    console.warn(
+                        `[ReplicateTrade] Carnet fin sur VENTE ${target.alias} : ${sellWalk.fillableShares.toFixed(2)} / ${exitDecision.sharesToSell.toFixed(2)} parts disponibles au-dessus de ${minSellPrice.toFixed(4)} (FAK partiel)`
+                    );
+                }
+            }
 
             console.log(
                 `[ReplicateTrade] Exécution VENTE pour ${target.alias} (${exitDecision.sharesToSell} parts vendues)`
@@ -185,7 +241,12 @@ export class ReplicateTradeUseCase {
                 {
                     maxSlippagePercent: effectiveRules.maxSlippagePercent,
                     targetPrice: currentPrice,
+                    // FAK (Fill-And-Kill) : préférable à FOK en copy-trading pour sortir immédiatement sur carnet fin sans tout annuler.
                     orderType: "FAK",
+                    ...(sellOrderBook?.tickSize !== undefined
+                        ? { tickSize: sellOrderBook.tickSize }
+                        : {}),
+                    ...(sellOrderBook ? { orderBookSnapshot: sellOrderBook } : {}),
                 }
             );
             const executed: ExecutedTrade = {
@@ -389,18 +450,47 @@ export class ReplicateTradeUseCase {
             return null;
         }
 
+        const maxResolutionDays = resolveEffectiveMaxResolutionDays(
+            config as RiskConfigWithHorizon,
+            target as TargetWithHorizon
+        );
         const priceTokenId = trade.assetAddress || trade.conditionId;
-        const [currentPrice, alreadyExecuted] = await Promise.all([
-            targetExecutor.getCurrentBestPrice(priceTokenId, "BUY"),
+        // 1. Résoudre l'anti-doublon et l'échéance AVANT de lire le carnet afin d'éviter un prix périmé
+        const [alreadyExecuted, resolvedEndDate] = await Promise.all([
             !isTargetDryRun && this.apiClient.hasExecutedTrade
                 ? this.apiClient.hasExecutedTrade(trade.id, trade.transactionHash)
                 : Promise.resolve(false),
+            !trade.endDate && maxResolutionDays > 0
+                ? this.horizonResolver.resolveEndDate(trade.conditionId)
+                : Promise.resolve(trade.endDate),
         ]);
-        const evaluation = this.evaluateTrade.evaluate(trade, currentPrice, config, target);
+        const effectiveTrade: DetectedTrade =
+            !trade.endDate && resolvedEndDate ? { ...trade, endDate: resolvedEndDate } : trade;
+
+        if (alreadyExecuted) {
+            console.log(
+                `[ReplicateTrade] Anti-doublon DB : trade ${trade.id} déjà exécuté, achat ignoré pour ${target.alias}.`
+            );
+            return null;
+        }
+
+        // 2. Lecture fraîche du carnet complet (/book) pour VWAP/spread/liquidité ; fallback /price
+        const orderBookSnapshot: OrderBookSnapshot | null = targetExecutor.getOrderBookSnapshot
+            ? await targetExecutor.getOrderBookSnapshot(priceTokenId)
+            : null;
+        const currentPrice =
+            orderBookSnapshot?.asks[0]?.price ??
+            (await targetExecutor.getCurrentBestPrice(priceTokenId, "BUY"));
+        const evaluation = this.evaluateTrade.evaluate(
+            effectiveTrade,
+            currentPrice,
+            config,
+            target
+        );
 
         if (!evaluation.isValid) {
             await this.handleRejection(
-                trade,
+                effectiveTrade,
                 target,
                 evaluation.reason,
                 isTargetDryRun,
@@ -410,35 +500,85 @@ export class ReplicateTradeUseCase {
             return null;
         }
 
-        if (alreadyExecuted) {
-            console.log(
-                `[ReplicateTrade] Anti-doublon DB : trade ${trade.id} déjà exécuté, achat ignoré pour ${target.alias}.`
+        const allocatedSizeUsdc = simulation.finalOrderUsdc;
+        let effectiveOrderUsdc = allocatedSizeUsdc;
+
+        // 3. Garde-fous carnet anti-slippage : spread excessif, liquidité disponible sous maxPrice & sizing FAK
+        if (orderBookSnapshot && orderBookSnapshot.asks.length > 0) {
+            const bestAsk = orderBookSnapshot.asks[0]?.price ?? null;
+            const bestBid = orderBookSnapshot.bids[0]?.price ?? null;
+            const spreadCheck = evaluateOrderBookSpread(bestAsk, bestBid);
+            if (!spreadCheck.isValid) {
+                await this.handleRejection(
+                    effectiveTrade,
+                    target,
+                    spreadCheck.reason,
+                    isTargetDryRun,
+                    buildIntendedSnapshot(bestAsk ?? trade.price),
+                    rules.notifications
+                );
+                return null;
+            }
+
+            const maxAllowedPrice = floorPriceToTick(
+                effectiveTrade.price * (1 + rules.maxSlippagePercent / 100),
+                orderBookSnapshot.tickSize
             );
-            return null;
+            const depthWalk = walkOrderBookForBuy(
+                orderBookSnapshot,
+                allocatedSizeUsdc,
+                maxAllowedPrice
+            );
+            if (depthWalk.fillableUsdc < MIN_POLYMARKET_ORDER_USDC) {
+                await this.handleRejection(
+                    effectiveTrade,
+                    target,
+                    `LIQUIDITE_INSUFFISANTE_SOUS_SLIPPAGE (Disponible: ${depthWalk.fillableUsdc.toFixed(2)} USDC < Min: ${MIN_POLYMARKET_ORDER_USDC.toFixed(2)} USDC sous maxPrice=${maxAllowedPrice.toFixed(4)})`,
+                    isTargetDryRun,
+                    buildIntendedSnapshot(bestAsk ?? trade.price),
+                    rules.notifications
+                );
+                return null;
+            }
+            if (depthWalk.fillableUsdc < allocatedSizeUsdc) {
+                effectiveOrderUsdc = Math.floor(depthWalk.fillableUsdc * 100) / 100;
+                console.log(
+                    `[ReplicateTrade] Carnet fin sur ACHAT ${target.alias} : taille adaptée ${allocatedSizeUsdc.toFixed(2)} -> ${effectiveOrderUsdc.toFixed(2)} USDC (VWAP=${depthWalk.vwapPrice?.toFixed(4) ?? "—"}, maxPrice=${maxAllowedPrice.toFixed(4)})`
+                );
+            }
         }
 
-        const allocatedSizeUsdc = simulation.finalOrderUsdc;
         console.log(
-            `[ReplicateTrade] Exécution ACHAT pour ${target.alias} sur ${trade.marketQuestion} (${allocatedSizeUsdc.toFixed(2)} USDC)`
+            `[ReplicateTrade] Exécution ACHAT pour ${target.alias} sur ${effectiveTrade.marketQuestion} (${effectiveOrderUsdc.toFixed(2)} USDC)`
         );
 
+        const maxNegativeSlippagePercent = resolveEffectiveMaxNegativeSlippagePercent(
+            config as RiskConfigWithSlippageGuard,
+            target as TargetWithSlippageGuard
+        );
         let executedRaw: ExecutedTrade;
         try {
-            executedRaw = await targetExecutor.executeBuy(trade, allocatedSizeUsdc, {
+            executedRaw = await targetExecutor.executeBuy(effectiveTrade, effectiveOrderUsdc, {
                 maxSlippagePercent: rules.maxSlippagePercent,
-                targetPrice: trade.price,
+                maxNegativeSlippagePercent,
+                targetPrice: effectiveTrade.price,
+                // FAK (Fill-And-Kill) : remplit ce qui est dispo sous maxPrice et annule le reste immédiatement.
                 orderType: "FAK",
                 ...(currentPrice !== null ? { currentMarketPrice: currentPrice } : {}),
+                ...(orderBookSnapshot?.tickSize !== undefined
+                    ? { tickSize: orderBookSnapshot.tickSize }
+                    : {}),
+                ...(orderBookSnapshot ? { orderBookSnapshot } : {}),
             });
         } catch (err: unknown) {
             const msg = err instanceof Error ? err.message : String(err);
             if (msg.startsWith("CLOB_REJECTION")) {
                 await this.handleRejection(
-                    trade,
+                    effectiveTrade,
                     target,
                     msg,
                     isTargetDryRun,
-                    buildIntendedSnapshot(currentPrice ?? trade.price),
+                    buildIntendedSnapshot(currentPrice ?? effectiveTrade.price),
                     rules.notifications
                 );
                 return null;
@@ -448,8 +588,8 @@ export class ReplicateTradeUseCase {
         const executed: ExecutedTrade = {
             ...executedRaw,
             isDryRun: isTargetDryRun,
-            whaleShares: executedRaw.whaleShares ?? trade.sizeShares,
-            whaleSizeUsdc: executedRaw.whaleSizeUsdc ?? trade.sizeUsdc,
+            whaleShares: executedRaw.whaleShares ?? effectiveTrade.sizeShares,
+            whaleSizeUsdc: executedRaw.whaleSizeUsdc ?? effectiveTrade.sizeUsdc,
         };
         const now = Date.now();
         const cooldownMs = rules.buyCooldownSeconds * 1000;
@@ -461,7 +601,7 @@ export class ReplicateTradeUseCase {
         );
         await Promise.all([
             this.apiClient.recordTrade(executed),
-            this.recordWhaleSignal(trade, target, {
+            this.recordWhaleSignal(effectiveTrade, target, {
                 isDryRun: executed.isDryRun,
                 botAction: "REPLICATED",
                 botTradeId: executed.id,
@@ -615,7 +755,7 @@ export class ReplicateTradeUseCase {
         notifications?: TargetNotificationConfig
     ): Promise<void> {
         const now = Date.now();
-        const rejectionCategory = classifyRejectionCategory(reason);
+        const rejectionCategory = resolveBotRejectionCategory(reason, classifyRejectionCategory);
         const rejectedTradeId = `rej_${now}_${Math.random().toString(36).substring(2, 7)}`;
 
         const matchedPrefix = this.throttledRejectionPrefixes.find((prefix) =>
