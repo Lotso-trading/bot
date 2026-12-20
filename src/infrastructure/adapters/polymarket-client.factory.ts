@@ -33,6 +33,7 @@ export interface SecureClientLike {
         readonly walletType: number;
     };
     fetchPrice(request: { assetId: string; side: OrderSide }): Promise<string>;
+    fetchOrderBook?(request: { assetId: string }): Promise<unknown>;
     placeMarketOrder(request: MarketOrderRequestParam): Promise<OrderResponse>;
     fetchTradingApprovalsState?(): Promise<{ isFullyApproved: boolean; missing: unknown }>;
     setupTradingApprovals?(): Promise<void>;

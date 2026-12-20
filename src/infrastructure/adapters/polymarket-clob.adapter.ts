@@ -7,7 +7,14 @@ import {
     type SecureClient,
 } from "@polymarket/client";
 import { fetchBalanceAllowance } from "@polymarket/client/actions";
+import { fetchJson } from "../../common/http-client.ts";
 import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
+import {
+    ceilPriceToTick,
+    floorPriceToTick,
+    type OrderBookSnapshot,
+    parseOrderBookSnapshot,
+} from "../../common/orderbook-slippage.ts";
 import type { ExecutionOptions, IExecutorPort } from "../../domain/ports/executor.port.ts";
 import {
     type BalanceAllowanceFetcher,
@@ -22,10 +29,6 @@ export interface PolymarketClobAdapterDependencies extends PolymarketClientOverr
     clientFactory?: () => Promise<SecureClientLike>;
     balanceFetcher?: BalanceAllowanceFetcher;
     redeemer?: PolymarketRedeemerAdapter;
-}
-
-function clampPriceBound(price: number): number {
-    return Math.min(0.999, Math.max(0.001, Number(price.toFixed(4))));
 }
 
 function parsePositiveNumber(value: string | number | undefined): number {
@@ -210,6 +213,29 @@ export class PolymarketClobAdapter implements IExecutorPort {
         return null;
     }
 
+    async getOrderBookSnapshot(conditionId: string): Promise<OrderBookSnapshot | null> {
+        const tokenId = this.resolveTokenId({ conditionId });
+        try {
+            const client = await this.getClient();
+            if (typeof client.fetchOrderBook === "function") {
+                const rawBook = await client.fetchOrderBook({ assetId: tokenId });
+                const parsed = parseOrderBookSnapshot(rawBook, tokenId);
+                if (parsed) return parsed;
+            }
+        } catch (_err: unknown) {
+            // Fallback sur l'endpoint REST public /book
+        }
+        try {
+            const raw = await fetchJson<unknown>(`${this.host.replace(/\/+$/, "")}/book`, {
+                params: { token_id: tokenId },
+                timeoutMs: 3000,
+            });
+            return parseOrderBookSnapshot(raw, tokenId);
+        } catch (_err: unknown) {
+            return null;
+        }
+    }
+
     private async resolveAvailableConditionalShares(
         client: SecureClientLike,
         tokenId: string
@@ -254,7 +280,10 @@ export class PolymarketClobAdapter implements IExecutorPort {
             options.maxSlippagePercent >= 0 &&
             referencePrice > 0
         ) {
-            maxPrice = clampPriceBound(referencePrice * (1 + options.maxSlippagePercent / 100));
+            maxPrice = floorPriceToTick(
+                referencePrice * (1 + options.maxSlippagePercent / 100),
+                options?.tickSize ?? options?.orderBookSnapshot?.tickSize
+            );
         }
 
         console.log(
@@ -358,7 +387,10 @@ export class PolymarketClobAdapter implements IExecutorPort {
             options.maxSlippagePercent >= 0 &&
             marketPrice > 0
         ) {
-            minPrice = clampPriceBound(marketPrice * (1 - options.maxSlippagePercent / 100));
+            minPrice = ceilPriceToTick(
+                marketPrice * (1 - options.maxSlippagePercent / 100),
+                options?.tickSize ?? options?.orderBookSnapshot?.tickSize
+            );
         }
 
         console.log(

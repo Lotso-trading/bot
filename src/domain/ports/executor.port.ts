@@ -1,4 +1,5 @@
 import type { DetectedTrade, ExecutedTrade, OpenPosition } from "@lotso-trading/shared";
+import type { OrderBookSnapshot } from "../../common/orderbook-slippage.ts";
 
 export interface ExecutionOptions {
     maxSlippagePercent?: number;
@@ -6,6 +7,8 @@ export interface ExecutionOptions {
     targetPrice?: number;
     orderType?: "FAK" | "FOK";
     currentMarketPrice?: number;
+    tickSize?: number;
+    orderBookSnapshot?: OrderBookSnapshot;
 }
 
 export interface IExecutorPort {
@@ -23,6 +26,7 @@ export interface IExecutorPort {
     ): Promise<ExecutedTrade>;
     getAvailableBalanceUsdc(forceRefresh?: boolean): Promise<number>;
     getCurrentBestPrice(conditionId: string, side: "BUY" | "SELL"): Promise<number | null>;
+    getOrderBookSnapshot?(conditionId: string): Promise<OrderBookSnapshot | null>;
     redeemWinningPosition?(conditionId: string): Promise<string>;
     ensureApprovals?(): Promise<void>;
 }

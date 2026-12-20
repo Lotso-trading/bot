@@ -23,6 +23,14 @@ import {
 } from "../../common/market-horizon.ts";
 import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
 import {
+    evaluateOrderBookSpread,
+    floorPriceToTick,
+    MIN_POLYMARKET_ORDER_USDC,
+    type OrderBookSnapshot,
+    walkOrderBookForBuy,
+    walkOrderBookForSell,
+} from "../../common/orderbook-slippage.ts";
+import {
     type RiskConfigWithSlippageGuard,
     resolveBotRejectionCategory,
     resolveEffectiveMaxNegativeSlippagePercent,
@@ -57,6 +65,8 @@ export class ReplicateTradeUseCase {
         "EXPOSITION_MAX_BALEINE_ATTEINTE",
         "EXPOSITION_MAX_MARCHE_ATTEINTE",
         "HORIZON_TROP_LOINTAIN",
+        "SPREAD_EXCESSIF",
+        "LIQUIDITE_INSUFFISANTE_SOUS_SLIPPAGE",
     ];
     private maxObservedCooldownMs = 0;
     private lastKnownEffectiveBalanceLive: number | undefined;
@@ -196,8 +206,28 @@ export class ReplicateTradeUseCase {
 
             const targetExecutor = this.getExecutorForTarget(isTargetDryRun);
             const sellPriceTokenId = exitDecision.position.assetAddress || trade.conditionId;
+            const sellOrderBook: OrderBookSnapshot | null = targetExecutor.getOrderBookSnapshot
+                ? await targetExecutor.getOrderBookSnapshot(sellPriceTokenId)
+                : null;
+            const bestBidFromBook = sellOrderBook?.bids[0]?.price ?? null;
             const currentPrice =
-                (await targetExecutor.getCurrentBestPrice(sellPriceTokenId, "SELL")) ?? trade.price;
+                bestBidFromBook ??
+                (await targetExecutor.getCurrentBestPrice(sellPriceTokenId, "SELL")) ??
+                trade.price;
+
+            if (sellOrderBook && sellOrderBook.bids.length > 0) {
+                const minSellPrice = currentPrice * (1 - effectiveRules.maxSlippagePercent / 100);
+                const sellWalk = walkOrderBookForSell(
+                    sellOrderBook,
+                    exitDecision.sharesToSell,
+                    minSellPrice
+                );
+                if (sellWalk.isPartial) {
+                    console.warn(
+                        `[ReplicateTrade] Carnet fin sur VENTE ${target.alias} : ${sellWalk.fillableShares.toFixed(2)} / ${exitDecision.sharesToSell.toFixed(2)} parts disponibles au-dessus de ${minSellPrice.toFixed(4)} (FAK partiel)`
+                    );
+                }
+            }
 
             console.log(
                 `[ReplicateTrade] Exécution VENTE pour ${target.alias} (${exitDecision.sharesToSell} parts vendues)`
@@ -211,7 +241,12 @@ export class ReplicateTradeUseCase {
                 {
                     maxSlippagePercent: effectiveRules.maxSlippagePercent,
                     targetPrice: currentPrice,
+                    // FAK (Fill-And-Kill) : préférable à FOK en copy-trading pour sortir immédiatement sur carnet fin sans tout annuler.
                     orderType: "FAK",
+                    ...(sellOrderBook?.tickSize !== undefined
+                        ? { tickSize: sellOrderBook.tickSize }
+                        : {}),
+                    ...(sellOrderBook ? { orderBookSnapshot: sellOrderBook } : {}),
                 }
             );
             const executed: ExecutedTrade = {
@@ -420,8 +455,8 @@ export class ReplicateTradeUseCase {
             target as TargetWithHorizon
         );
         const priceTokenId = trade.assetAddress || trade.conditionId;
-        const [currentPrice, alreadyExecuted, resolvedEndDate] = await Promise.all([
-            targetExecutor.getCurrentBestPrice(priceTokenId, "BUY"),
+        // 1. Résoudre l'anti-doublon et l'échéance AVANT de lire le carnet afin d'éviter un prix périmé
+        const [alreadyExecuted, resolvedEndDate] = await Promise.all([
             !isTargetDryRun && this.apiClient.hasExecutedTrade
                 ? this.apiClient.hasExecutedTrade(trade.id, trade.transactionHash)
                 : Promise.resolve(false),
@@ -431,6 +466,21 @@ export class ReplicateTradeUseCase {
         ]);
         const effectiveTrade: DetectedTrade =
             !trade.endDate && resolvedEndDate ? { ...trade, endDate: resolvedEndDate } : trade;
+
+        if (alreadyExecuted) {
+            console.log(
+                `[ReplicateTrade] Anti-doublon DB : trade ${trade.id} déjà exécuté, achat ignoré pour ${target.alias}.`
+            );
+            return null;
+        }
+
+        // 2. Lecture fraîche du carnet complet (/book) pour VWAP/spread/liquidité ; fallback /price
+        const orderBookSnapshot: OrderBookSnapshot | null = targetExecutor.getOrderBookSnapshot
+            ? await targetExecutor.getOrderBookSnapshot(priceTokenId)
+            : null;
+        const currentPrice =
+            orderBookSnapshot?.asks[0]?.price ??
+            (await targetExecutor.getCurrentBestPrice(priceTokenId, "BUY"));
         const evaluation = this.evaluateTrade.evaluate(
             effectiveTrade,
             currentPrice,
@@ -450,16 +500,56 @@ export class ReplicateTradeUseCase {
             return null;
         }
 
-        if (alreadyExecuted) {
-            console.log(
-                `[ReplicateTrade] Anti-doublon DB : trade ${trade.id} déjà exécuté, achat ignoré pour ${target.alias}.`
+        const allocatedSizeUsdc = simulation.finalOrderUsdc;
+        let effectiveOrderUsdc = allocatedSizeUsdc;
+
+        // 3. Garde-fous carnet anti-slippage : spread excessif, liquidité disponible sous maxPrice & sizing FAK
+        if (orderBookSnapshot && orderBookSnapshot.asks.length > 0) {
+            const bestAsk = orderBookSnapshot.asks[0]?.price ?? null;
+            const bestBid = orderBookSnapshot.bids[0]?.price ?? null;
+            const spreadCheck = evaluateOrderBookSpread(bestAsk, bestBid);
+            if (!spreadCheck.isValid) {
+                await this.handleRejection(
+                    effectiveTrade,
+                    target,
+                    spreadCheck.reason,
+                    isTargetDryRun,
+                    buildIntendedSnapshot(bestAsk ?? trade.price),
+                    rules.notifications
+                );
+                return null;
+            }
+
+            const maxAllowedPrice = floorPriceToTick(
+                effectiveTrade.price * (1 + rules.maxSlippagePercent / 100),
+                orderBookSnapshot.tickSize
             );
-            return null;
+            const depthWalk = walkOrderBookForBuy(
+                orderBookSnapshot,
+                allocatedSizeUsdc,
+                maxAllowedPrice
+            );
+            if (depthWalk.fillableUsdc < MIN_POLYMARKET_ORDER_USDC) {
+                await this.handleRejection(
+                    effectiveTrade,
+                    target,
+                    `LIQUIDITE_INSUFFISANTE_SOUS_SLIPPAGE (Disponible: ${depthWalk.fillableUsdc.toFixed(2)} USDC < Min: ${MIN_POLYMARKET_ORDER_USDC.toFixed(2)} USDC sous maxPrice=${maxAllowedPrice.toFixed(4)})`,
+                    isTargetDryRun,
+                    buildIntendedSnapshot(bestAsk ?? trade.price),
+                    rules.notifications
+                );
+                return null;
+            }
+            if (depthWalk.fillableUsdc < allocatedSizeUsdc) {
+                effectiveOrderUsdc = Math.floor(depthWalk.fillableUsdc * 100) / 100;
+                console.log(
+                    `[ReplicateTrade] Carnet fin sur ACHAT ${target.alias} : taille adaptée ${allocatedSizeUsdc.toFixed(2)} -> ${effectiveOrderUsdc.toFixed(2)} USDC (VWAP=${depthWalk.vwapPrice?.toFixed(4) ?? "—"}, maxPrice=${maxAllowedPrice.toFixed(4)})`
+                );
+            }
         }
 
-        const allocatedSizeUsdc = simulation.finalOrderUsdc;
         console.log(
-            `[ReplicateTrade] Exécution ACHAT pour ${target.alias} sur ${effectiveTrade.marketQuestion} (${allocatedSizeUsdc.toFixed(2)} USDC)`
+            `[ReplicateTrade] Exécution ACHAT pour ${target.alias} sur ${effectiveTrade.marketQuestion} (${effectiveOrderUsdc.toFixed(2)} USDC)`
         );
 
         const maxNegativeSlippagePercent = resolveEffectiveMaxNegativeSlippagePercent(
@@ -468,12 +558,17 @@ export class ReplicateTradeUseCase {
         );
         let executedRaw: ExecutedTrade;
         try {
-            executedRaw = await targetExecutor.executeBuy(effectiveTrade, allocatedSizeUsdc, {
+            executedRaw = await targetExecutor.executeBuy(effectiveTrade, effectiveOrderUsdc, {
                 maxSlippagePercent: rules.maxSlippagePercent,
                 maxNegativeSlippagePercent,
                 targetPrice: effectiveTrade.price,
+                // FAK (Fill-And-Kill) : remplit ce qui est dispo sous maxPrice et annule le reste immédiatement.
                 orderType: "FAK",
                 ...(currentPrice !== null ? { currentMarketPrice: currentPrice } : {}),
+                ...(orderBookSnapshot?.tickSize !== undefined
+                    ? { tickSize: orderBookSnapshot.tickSize }
+                    : {}),
+                ...(orderBookSnapshot ? { orderBookSnapshot } : {}),
             });
         } catch (err: unknown) {
             const msg = err instanceof Error ? err.message : String(err);
