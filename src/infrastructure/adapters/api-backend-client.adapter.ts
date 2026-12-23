@@ -15,6 +15,7 @@ import {
 import type { WhaleSnapshotPayloadItem } from "../../application/use-cases/sync-whale-snapshots.use-case.ts";
 import { BotHmacSigner } from "../../common/bot-hmac.ts";
 import { type FetchJsonOptions, fetchJson } from "../../common/http-client.ts";
+import { latencyTelemetry, type TelemetrySnapshot } from "../../common/latency-telemetry.ts";
 import type {
     ExecutedTradeLookupOptions,
     IApiClientPort,
@@ -272,6 +273,18 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         }
     }
 
+    async sendTelemetry(snapshot: TelemetrySnapshot): Promise<void> {
+        try {
+            await this.fetchSignedJson(`${this.normalizedBaseUrl}/api/metrics/telemetry`, {
+                method: "POST",
+                body: snapshot,
+                timeoutMs: 3000,
+            });
+        } catch (_err: unknown) {
+            // Non bloquant : la télémétrie ne doit jamais perturber le trading
+        }
+    }
+
     async sendShutdown(): Promise<void> {
         try {
             await this.fetchSignedJson(`${this.normalizedBaseUrl}/api/config/shutdown`, {
@@ -293,13 +306,16 @@ export class ApiBackendClientAdapter implements IApiClientPort {
             this.positionsCacheTtlMs > 0 &&
             Date.now() - cached.fetchedAt < this.positionsCacheTtlMs
         ) {
+            latencyTelemetry.increment("apiCacheHits");
             return cached.value;
         }
 
         const existingInFlight = this.positionsInFlight.get(modeKey);
         if (existingInFlight) {
+            latencyTelemetry.increment("apiCacheHits");
             return await existingInFlight;
         }
+        latencyTelemetry.increment("apiCacheMisses");
 
         const reqEpoch = this.positionsCacheEpoch;
         const pending = (async (): Promise<OpenPosition[]> => {
@@ -376,13 +392,16 @@ export class ApiBackendClientAdapter implements IApiClientPort {
             this.metricsCacheTtlMs > 0 &&
             Date.now() - cached.fetchedAt < this.metricsCacheTtlMs
         ) {
+            latencyTelemetry.increment("apiCacheHits");
             return cached.value;
         }
 
         const existingInFlight = this.metricsInFlight.get(modeKey);
         if (existingInFlight) {
+            latencyTelemetry.increment("apiCacheHits");
             return await existingInFlight;
         }
+        latencyTelemetry.increment("apiCacheMisses");
 
         const reqEpoch = this.metricsCacheEpoch;
         const pending = (async () => {
@@ -430,8 +449,10 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         const cacheKey = `${detectedTradeId}|${normalizedTxHash ?? ""}|${normalizedTarget ?? ""}|${normalizedAsset ?? ""}`;
 
         if (this.executedTradePositiveCache.has(cacheKey)) {
+            latencyTelemetry.increment("apiCacheHits");
             return true;
         }
+        latencyTelemetry.increment("apiCacheMisses");
 
         try {
             const res = await this.fetchSignedJson<{

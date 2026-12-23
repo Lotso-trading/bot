@@ -127,19 +127,21 @@ export interface WatchEventParamsLike {
 
 export interface PublicClientLike {
     watchEvent(params: WatchEventParamsLike): () => void;
+    dispose?: () => void;
 }
 
 export interface PolygonRpcTrackerOptions {
     readonly negRiskExchangeAddress?: string;
     readonly gammaApiUrl?: string;
     readonly clobApiUrl?: string;
+    readonly extraWsRpcUrls?: readonly string[];
     readonly metadataResolver?: TokenMetadataResolver;
     readonly metadataTimeoutMs?: number;
     readonly metadataCacheMaxEntries?: number;
     readonly negativeCacheTtlMs?: number;
     readonly pollingIntervalMs?: number;
     readonly now?: () => number;
-    readonly clientFactory?: () => PublicClientLike;
+    readonly clientFactory?: (wsUrl?: string) => PublicClientLike;
 }
 
 interface MetadataCacheEntry {
@@ -449,19 +451,22 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
     private targetSignature = "";
     private isRunning = false;
     private client: PublicClientLike | null = null;
+    private secondaryClients: Array<{ readonly url: string; readonly client: PublicClientLike }> =
+        [];
     private unwatchers: Array<() => void> = [];
     private activeOnTrade: OnTradeCallback | null = null;
 
     private readonly exchangeAddresses: `0x${string}`[];
     private readonly exchangeAddressSet: Set<string>;
     private readonly gammaApiUrl: string;
+    private readonly extraWsRpcUrls: string[];
     private readonly metadataResolver: TokenMetadataResolver;
     private readonly metadataTimeoutMs: number;
     private readonly metadataCacheMaxEntries: number;
     private readonly negativeCacheTtlMs: number;
     private readonly pollingIntervalMs: number;
     private readonly now: () => number;
-    private readonly clientFactory?: () => PublicClientLike;
+    private readonly clientFactory?: (wsUrl?: string) => PublicClientLike;
 
     private readonly metadataCache = new Map<string, MetadataCacheEntry>();
     private readonly inFlightMetadata = new Map<string, Promise<TokenMarketMetadata | null>>();
@@ -486,6 +491,7 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
             /\/+$/,
             ""
         );
+        this.extraWsRpcUrls = this.resolveExtraWsRpcUrls(options?.extraWsRpcUrls);
         this.metadataTimeoutMs = Math.max(
             100,
             options?.metadataTimeoutMs ?? DEFAULT_METADATA_TIMEOUT_MS
@@ -509,6 +515,8 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
     }
 
     async start(targets: TargetTrader[], onTrade: OnTradeCallback): Promise<void> {
+        this.clearWatchers();
+        this.disposeSecondaryClients();
         this.activeOnTrade = onTrade;
         this.isRunning = true;
         this.applyTargets(targets);
@@ -520,7 +528,7 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
 
         try {
             this.client = this.clientFactory
-                ? this.clientFactory()
+                ? this.clientFactory(this.wsRpcUrl)
                 : this.createDefaultClient(useWebSocket);
 
             console.log(
@@ -528,19 +536,37 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
                     ? `[PolygonRpcTracker] Connecté au flux WebSocket Polygon (${this.wsRpcUrl})`
                     : `[PolygonRpcTracker] Connecté au RPC Polygon (${this.rpcUrl})`
             );
-
-            this.rebindWatchers();
         } catch (err: unknown) {
             console.warn(
                 "[PolygonRpcTracker] Impossible d'initialiser le provider RPC Polygon:",
                 err
             );
         }
+
+        // Connexion des nœuds WS secondaires en course multi-RPC (tout échec reste isolé)
+        for (const extraUrl of this.extraWsRpcUrls) {
+            try {
+                const secondaryClient = this.clientFactory
+                    ? this.clientFactory(extraUrl)
+                    : this.createDefaultClient(true, extraUrl);
+                this.secondaryClients.push({ url: extraUrl, client: secondaryClient });
+                console.log(
+                    `[PolygonRpcTracker] Connecté au flux WebSocket Polygon secondaire (${extraUrl})`
+                );
+            } catch (err: unknown) {
+                console.warn(
+                    `[PolygonRpcTracker] Impossible de connecter le flux WebSocket secondaire (${extraUrl}):`,
+                    err
+                );
+            }
+        }
+
+        this.rebindWatchers();
     }
 
     updateTargets(targets: TargetTrader[]): void {
         const changed = this.applyTargets(targets);
-        if (changed && this.isRunning && this.client) {
+        if (changed && this.isRunning && (this.client || this.secondaryClients.length > 0)) {
             this.rebindWatchers();
         }
     }
@@ -549,6 +575,12 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
         this.isRunning = false;
         this.activeOnTrade = null;
         this.clearWatchers();
+        this.disposeSecondaryClients();
+        try {
+            this.client?.dispose?.();
+        } catch {
+            // Ignoré lors de la fermeture du client principal
+        }
         this.inFlightMetadata.clear();
         this.client = null;
         console.log("[PolygonRpcTracker] Arrêt de l'écouteur Polygon RPC");
@@ -653,10 +685,41 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
         return emitted;
     }
 
-    private createDefaultClient(useWebSocket: boolean): PublicClientLike {
+    private resolveExtraWsRpcUrls(urls?: readonly string[]): string[] {
+        if (!urls || urls.length === 0) return [];
+        const seen = new Set<string>();
+        const primaryTrimmed = this.wsRpcUrl?.trim();
+        if (primaryTrimmed) {
+            seen.add(primaryTrimmed);
+        }
+        const resolved: string[] = [];
+        for (const raw of urls) {
+            const trimmed = raw?.trim();
+            if (!trimmed) continue;
+            if (!trimmed.startsWith("ws://") && !trimmed.startsWith("wss://")) continue;
+            if (seen.has(trimmed)) continue;
+            seen.add(trimmed);
+            resolved.push(trimmed);
+        }
+        return resolved;
+    }
+
+    private disposeSecondaryClients(): void {
+        for (const entry of this.secondaryClients) {
+            try {
+                entry.client.dispose?.();
+            } catch {
+                // Ignoré lors de la fermeture du client secondaire
+            }
+        }
+        this.secondaryClients = [];
+    }
+
+    private createDefaultClient(useWebSocket: boolean, wsUrlOverride?: string): PublicClientLike {
+        const targetWsUrl = wsUrlOverride ?? this.wsRpcUrl;
         const transport =
-            useWebSocket && this.wsRpcUrl
-                ? webSocket(this.wsRpcUrl, { reconnect: true })
+            useWebSocket && targetWsUrl
+                ? webSocket(targetWsUrl, { reconnect: true })
                 : http(this.rpcUrl);
 
         const publicClient: PublicClient = createPublicClient({
@@ -664,7 +727,7 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
             transport,
         });
 
-        return {
+        const clientLike: PublicClientLike = {
             watchEvent: (params) =>
                 params.event === ORDER_FILLED_V2_EVENT
                     ? publicClient.watchEvent({
@@ -684,6 +747,23 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
                           onError: params.onError,
                       }),
         };
+
+        if (useWebSocket && targetWsUrl) {
+            clientLike.dispose = () => {
+                const maybeGetRpcClient = (
+                    publicClient.transport as {
+                        getRpcClient?: () => Promise<{ close?: () => void }>;
+                    }
+                ).getRpcClient;
+                if (typeof maybeGetRpcClient === "function") {
+                    void maybeGetRpcClient()
+                        .then((rpcClient) => rpcClient?.close?.())
+                        .catch(() => {});
+                }
+            };
+        }
+
+        return clientLike;
     }
 
     private applyTargets(targets: TargetTrader[]): boolean {
@@ -720,7 +800,15 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
 
     private rebindWatchers(): void {
         this.clearWatchers();
-        if (!this.isRunning || !this.client || !this.activeOnTrade) return;
+        if (!this.isRunning || !this.activeOnTrade) return;
+        const clients: Array<{ readonly label: string; readonly client: PublicClientLike }> = [];
+        if (this.client) {
+            clients.push({ label: "primary", client: this.client });
+        }
+        for (const secondary of this.secondaryClients) {
+            clients.push({ label: secondary.url, client: secondary.client });
+        }
+        if (clients.length === 0) return;
         if (this.exchangeAddresses.length === 0 || this.targetAddressMap.size === 0) return;
 
         const targetAddresses = Array.from(this.targetAddressMap.keys()) as `0x${string}`[];
@@ -738,14 +826,15 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
         };
 
         const bindWatcher = (
+            client: PublicClientLike,
+            clientLabel: string,
             event: typeof ORDER_FILLED_V2_EVENT | typeof ORDER_FILLED_V1_EVENT,
             role: "MAKER" | "TAKER",
             label: "V2" | "V1"
         ): void => {
-            if (!this.client) return;
             const args = role === "MAKER" ? { maker: targetAddresses } : { taker: targetAddresses };
             try {
-                const unwatch = this.client.watchEvent({
+                const unwatch = client.watchEvent({
                     address: addressFilter,
                     event,
                     args,
@@ -755,7 +844,7 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
                             void this.handleLog(log, onTrade, role).catch((err: unknown) => {
                                 if (this.debugLogging) {
                                     console.warn(
-                                        `[PolygonRpcTracker] Erreur traitement log ${label} ${role}:`,
+                                        `[PolygonRpcTracker] Erreur traitement log ${label} ${role} (${clientLabel}):`,
                                         err
                                     );
                                 }
@@ -767,7 +856,7 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
                 this.unwatchers.push(unwatch);
             } catch (err: unknown) {
                 console.warn(
-                    `[PolygonRpcTracker] Impossible de souscrire au flux OrderFilled ${label} (${role}):`,
+                    `[PolygonRpcTracker] Impossible de souscrire au flux OrderFilled ${label} (${role}, ${clientLabel}):`,
                     err
                 );
             }
@@ -775,10 +864,12 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
 
         // Filtrage natif côté nœud RPC via `event` + `args` (un événement singulier par souscription :
         // viem encode correctement [topic0, null, [...makers], null] et [topic0, null, null, [...takers]]).
-        bindWatcher(ORDER_FILLED_V2_EVENT, "MAKER", "V2");
-        bindWatcher(ORDER_FILLED_V2_EVENT, "TAKER", "V2");
-        bindWatcher(ORDER_FILLED_V1_EVENT, "MAKER", "V1");
-        bindWatcher(ORDER_FILLED_V1_EVENT, "TAKER", "V1");
+        for (const { label: clientLabel, client } of clients) {
+            bindWatcher(client, clientLabel, ORDER_FILLED_V2_EVENT, "MAKER", "V2");
+            bindWatcher(client, clientLabel, ORDER_FILLED_V2_EVENT, "TAKER", "V2");
+            bindWatcher(client, clientLabel, ORDER_FILLED_V1_EVENT, "MAKER", "V1");
+            bindWatcher(client, clientLabel, ORDER_FILLED_V1_EVENT, "TAKER", "V1");
+        }
     }
 
     private async resolveTokenMetadata(tokenId: string): Promise<TokenMarketMetadata | null> {

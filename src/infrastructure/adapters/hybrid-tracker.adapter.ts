@@ -1,4 +1,5 @@
 import type { DetectedTrade, TargetTrader } from "@lotso-trading/shared";
+import { latencyTelemetry } from "../../common/latency-telemetry.ts";
 import type { ITrackerPort, OnTradeCallback } from "../../domain/ports/tracker.port.ts";
 import { Deduplicator } from "../deduplication/deduplicator.ts";
 import type { PolygonRpcTrackerAdapter } from "./polygon-rpc-tracker.adapter.ts";
@@ -22,6 +23,9 @@ export class HybridTrackerAdapter implements ITrackerPort {
                 return;
             }
             this.deduplicator.markProcessed(dedupKey);
+            latencyTelemetry.recordFirstSource(
+                trade.source === "POLYGON_RPC" ? "POLYGON_RPC" : "POLYMARKET_API"
+            );
 
             await onTrade(trade);
         };

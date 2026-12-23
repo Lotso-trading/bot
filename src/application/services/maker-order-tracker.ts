@@ -5,6 +5,7 @@ import {
     type TargetTrader,
     type WhaleTradeRecord,
 } from "@lotso-trading/shared";
+import { mapWithConcurrency } from "../../common/async-pool.ts";
 import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
 import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
 import type {
@@ -61,9 +62,11 @@ export class MakerOrderTracker {
     private pollPromise: Promise<void> | null = null;
     private stopped = false;
     private readonly pollIntervalMs: number;
+    private readonly pollConcurrency: number;
 
-    constructor(options?: { pollIntervalMs?: number }) {
+    constructor(options?: { pollIntervalMs?: number; pollConcurrency?: number }) {
         this.pollIntervalMs = Math.max(20, options?.pollIntervalMs ?? 2_000);
+        this.pollConcurrency = Math.max(1, Math.floor(options?.pollConcurrency ?? 6));
     }
 
     get pendingCount(): number {
@@ -128,11 +131,11 @@ export class MakerOrderTracker {
             return await this.pollPromise;
         }
         const task = (async () => {
-            const snapshot = [...this.entries.entries()];
-            for (const [orderId, entry] of snapshot) {
-                if (this.stopped || entry.settling) continue;
+            const snapshot = [...this.entries.entries()].filter(([, entry]) => !entry.settling);
+            await mapWithConcurrency(snapshot, this.pollConcurrency, async ([orderId, entry]) => {
+                if (this.stopped || entry.settling) return;
                 await this.checkEntry(orderId, entry);
-            }
+            });
             this.stopPollingIfEmpty();
         })().finally(() => {
             this.pollPromise = null;

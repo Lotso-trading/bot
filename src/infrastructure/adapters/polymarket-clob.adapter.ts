@@ -224,25 +224,27 @@ export class PolymarketClobAdapter implements IExecutorPort {
 
     async getOrderBookSnapshot(conditionId: string): Promise<OrderBookSnapshot | null> {
         const tokenId = this.resolveTokenId({ conditionId });
-        try {
-            const client = await this.getClient();
-            if (typeof client.fetchOrderBook === "function") {
-                const rawBook = await client.fetchOrderBook({ assetId: tokenId });
-                const parsed = parseOrderBookSnapshot(rawBook, tokenId);
-                if (parsed) return parsed;
-            }
-        } catch (_err: unknown) {
-            // Fallback sur l'endpoint REST public /book
-        }
+        // Appel REST direct en priorité pour réutiliser le pool keep-alive Deno.HttpClient
         try {
             const raw = await fetchJson<unknown>(`${this.host.replace(/\/+$/, "")}/book`, {
                 params: { token_id: tokenId },
                 timeoutMs: 3000,
             });
-            return parseOrderBookSnapshot(raw, tokenId);
+            const parsed = parseOrderBookSnapshot(raw, tokenId);
+            if (parsed) return parsed;
         } catch (_err: unknown) {
-            return null;
+            // Fallback sur client.fetchOrderBook() du SDK
         }
+        try {
+            const client = await this.getClient();
+            if (typeof client.fetchOrderBook === "function") {
+                const rawBook = await client.fetchOrderBook({ assetId: tokenId });
+                return parseOrderBookSnapshot(rawBook, tokenId);
+            }
+        } catch (_err: unknown) {
+            // Ignoré lorsque le carnet est vide ou indisponible
+        }
+        return null;
     }
 
     private rememberConditionalAssetType(tokenId: string, assetType: AssetType): void {

@@ -21,6 +21,7 @@ export interface ClobWsClientLike {
 }
 
 export type ClobWsClientFactory = (url: string) => ClobWsClientLike;
+export type OrderBookUpdateListener = (assetId: string, snapshot: OrderBookSnapshot) => void;
 
 export interface ClobOrderBookWsOptions {
     readonly wsUrl?: string;
@@ -128,6 +129,7 @@ export class ClobOrderBookWsAdapter {
 
     private readonly subscribedAssets = new Set<string>();
     private readonly cache = new Map<string, CachedOrderBookEntry>();
+    private readonly bookUpdateListeners = new Set<OrderBookUpdateListener>();
 
     constructor(options: ClobOrderBookWsOptions = {}) {
         this.wsUrl = options.wsUrl?.trim() || DEFAULT_CLOB_WS_URL;
@@ -244,6 +246,24 @@ export class ClobOrderBookWsAdapter {
         return entry.snapshot;
     }
 
+    onBookUpdate(listener: OrderBookUpdateListener): () => void {
+        this.bookUpdateListeners.add(listener);
+        return () => {
+            this.bookUpdateListeners.delete(listener);
+        };
+    }
+
+    private emitBookUpdate(assetId: string, snapshot: OrderBookSnapshot): void {
+        if (this.bookUpdateListeners.size === 0) return;
+        for (const listener of this.bookUpdateListeners) {
+            try {
+                listener(assetId, snapshot);
+            } catch {
+                // Erreur isolée par écouteur pour protéger les autres abonnés
+            }
+        }
+    }
+
     /**
      * Traite une trame WebSocket brute (JSON simple, tableau de messages ou keepalive `PONG`).
      * Exposé pour permettre des tests unitaires déterministes sans socket réseau.
@@ -307,6 +327,7 @@ export class ClobOrderBookWsAdapter {
             snapshot,
             updatedAt: this.now(),
         });
+        this.emitBookUpdate(snapshot.assetId, snapshot);
     }
 
     private applyPriceChangeEvent(event: Record<string, unknown>): void {
@@ -319,6 +340,7 @@ export class ClobOrderBookWsAdapter {
         if (!changesList) return;
 
         const nowMs = this.now();
+        let updatedAssets: Set<string> | null = null;
         for (const rawChange of changesList) {
             if (!rawChange || typeof rawChange !== "object" || Array.isArray(rawChange)) continue;
             const change = rawChange as RawPriceChangeItem;
@@ -367,6 +389,19 @@ export class ClobOrderBookWsAdapter {
                 spreadPoints,
             };
             entry.updatedAt = nowMs;
+            if (!updatedAssets) {
+                updatedAssets = new Set<string>();
+            }
+            updatedAssets.add(assetId);
+        }
+
+        if (updatedAssets) {
+            for (const assetId of updatedAssets) {
+                const updatedEntry = this.cache.get(assetId);
+                if (updatedEntry) {
+                    this.emitBookUpdate(assetId, updatedEntry.snapshot);
+                }
+            }
         }
     }
 

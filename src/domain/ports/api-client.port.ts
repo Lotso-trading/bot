@@ -13,6 +13,7 @@ import type {
 } from "@lotso-trading/shared";
 
 import type { WhaleSnapshotPayloadItem } from "../../application/use-cases/sync-whale-snapshots.use-case.ts";
+import type { TelemetrySnapshot } from "../../common/latency-telemetry.ts";
 
 export interface OpenPositionLookupOptions {
     readonly assetAddress?: string;
@@ -88,6 +89,7 @@ export interface IApiClientPort {
         items: readonly MarkPriceUpdateItem[]
     ): Promise<{ updatedCount: number }>;
     sendHeartbeat(version?: string, dryRun?: boolean, liveBalanceUsdc?: number): Promise<void>;
+    sendTelemetry?(snapshot: TelemetrySnapshot): Promise<void>;
     sendShutdown(): Promise<void>;
     sendLogsBatch?(entries: CreateBotLogInput[]): Promise<void>;
     setWsConnected?(connected: boolean): void;

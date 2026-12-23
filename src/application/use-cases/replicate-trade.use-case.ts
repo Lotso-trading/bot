@@ -20,6 +20,7 @@ import {
     type WhaleTradeRecord,
 } from "@lotso-trading/shared";
 import { KeyedLocks } from "../../common/keyed-lock.ts";
+import { latencyTelemetry } from "../../common/latency-telemetry.ts";
 import { MarketHorizonResolver } from "../../common/market-horizon.ts";
 import { type MarketOptionFields, pickMarketOptionFields } from "../../common/market-options.ts";
 import {
@@ -373,6 +374,7 @@ export class ReplicateTradeUseCase {
         trade: DetectedTrade,
         target: TargetTrader
     ): Promise<ExecutedTrade | null> {
+        const buyStartedAtPerf = performance.now();
         const config = await this.apiClient.getBotConfig();
         const rules = resolveEffectiveTargetRules(config, target);
         const isTargetDryRun = rules.isSimulationMode;
@@ -870,6 +872,11 @@ export class ReplicateTradeUseCase {
             );
 
             let executedRaw: BuyExecutionResult;
+            const orderSendAtPerf = performance.now();
+            latencyTelemetry.recordDuration(
+                "pipelinePreOrderMs",
+                orderSendAtPerf - buyStartedAtPerf
+            );
             try {
                 executedRaw = await targetExecutor.executeBuy(effectiveTrade, effectiveOrderUsdc, {
                     maxSlippagePercent: rules.maxSlippagePercent,
@@ -885,7 +892,14 @@ export class ReplicateTradeUseCase {
                         : {}),
                     ...(orderBookSnapshot ? { orderBookSnapshot } : {}),
                 });
+                const orderAckAtPerf = performance.now();
+                latencyTelemetry.recordDuration("clobOrderRttMs", orderAckAtPerf - orderSendAtPerf);
+                latencyTelemetry.recordDuration("copyE2eMs", orderAckAtPerf - buyStartedAtPerf);
             } catch (err: unknown) {
+                latencyTelemetry.recordDuration(
+                    "clobOrderRttMs",
+                    performance.now() - orderSendAtPerf
+                );
                 const msg = err instanceof Error ? err.message : String(err);
                 if (msg.startsWith("CLOB_REJECTION")) {
                     await this.handleRejection(

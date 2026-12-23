@@ -13,8 +13,13 @@ import { ReplicateTradeUseCase } from "../application/use-cases/replicate-trade.
 import { SettlePositionsUseCase } from "../application/use-cases/settle-positions.use-case.ts";
 import { SyncWhaleSnapshotsUseCase } from "../application/use-cases/sync-whale-snapshots.use-case.ts";
 import { BotLogger, type BotLogTransport } from "../common/bot-logger.ts";
-import { closeSharedHttpClient } from "../common/http-client.ts";
+import {
+    closeSharedHttpClient,
+    setHttpMetricsObserver,
+    startHttpKeepAliveWarmup,
+} from "../common/http-client.ts";
 import { KeyedLocks } from "../common/keyed-lock.ts";
+import { latencyTelemetry } from "../common/latency-telemetry.ts";
 import { type BotBootstrapConfig, loadBotBootstrapConfig } from "../config/bot.config.ts";
 import type { IApiClientPort } from "../domain/ports/api-client.port.ts";
 import type { IExecutorPort } from "../domain/ports/executor.port.ts";
@@ -297,8 +302,10 @@ function wrapExecutorWithOrderBookCache(
             orderBookWs.subscribeAssets([assetId]);
             const cached = orderBookWs.getSnapshot(assetId);
             if (cached) {
+                latencyTelemetry.increment("orderbookWsHits");
                 return Promise.resolve(cached);
             }
+            latencyTelemetry.increment("orderbookRestFallbacks");
             return baseGetOrderBook(assetId);
         },
     };
@@ -336,6 +343,10 @@ export class BotRunner {
     private isRunning = false;
     private tracker: ITrackerPort | null = null;
     private orderBookWs: ClobOrderBookWsAdapter | null = null;
+    private orderBookWsTickUnsub: (() => void) | null = null;
+    private stopEventLoopMonitor: (() => void) | null = null;
+    private stopHttpWarmup: (() => void) | null = null;
+    private telemetryTimer: ReturnType<typeof setInterval> | null = null;
     private targetMap: Map<string, TargetTrader> = new Map();
     private wsClient: ApiWebSocketClientLike | null = null;
     private wsUnsubscribers: Array<() => void> = [];
@@ -517,6 +528,43 @@ export class BotRunner {
             );
             this.monitorExitsUseCase = monitorExitsUseCase;
 
+            if (orderBookWs) {
+                this.orderBookWsTickUnsub?.();
+                this.orderBookWsTickUnsub = orderBookWs.onBookUpdate((assetId, book) => {
+                    if (!this.isRunning) return;
+                    void monitorExitsUseCase.handleOrderBookTick(assetId, book).catch(() => {});
+                });
+            }
+
+            setHttpMetricsObserver((info) => latencyTelemetry.recordHttpObservation(info));
+            this.stopEventLoopMonitor?.();
+            this.stopEventLoopMonitor = latencyTelemetry.startEventLoopLagMonitor(1_000);
+
+            if (
+                !this.deps.createDryRunExecutor &&
+                !this.deps.createLiveExecutor &&
+                !this.deps.createTracker
+            ) {
+                this.stopHttpWarmup?.();
+                const clobBase = runtimeConfig.polymarketClobApiUrl.replace(/\/+$/, "");
+                this.stopHttpWarmup = startHttpKeepAliveWarmup([`${clobBase}/time`], 45_000);
+
+                if (this.telemetryTimer === null && apiClient.sendTelemetry) {
+                    this.telemetryTimer = setInterval(() => {
+                        if (!this.isRunning) return;
+                        void apiClient
+                            .sendTelemetry?.(latencyTelemetry.buildSnapshot())
+                            .catch(() => {});
+                    }, 10_000);
+                    if (
+                        typeof this.telemetryTimer === "number" &&
+                        typeof Deno?.unrefTimer === "function"
+                    ) {
+                        Deno.unrefTimer(this.telemetryTimer);
+                    }
+                }
+            }
+
             const autoRedeemUseCase = new AutoRedeemUseCase(
                 apiClient,
                 riskConfig.dryRun ? dryRunExecutor : liveResolution.executor,
@@ -631,6 +679,24 @@ export class BotRunner {
                 }
                 this.tracker = null;
             }
+
+            if (this.orderBookWsTickUnsub) {
+                this.orderBookWsTickUnsub();
+                this.orderBookWsTickUnsub = null;
+            }
+            if (this.telemetryTimer !== null) {
+                clearInterval(this.telemetryTimer);
+                this.telemetryTimer = null;
+            }
+            if (this.stopHttpWarmup) {
+                this.stopHttpWarmup();
+                this.stopHttpWarmup = null;
+            }
+            if (this.stopEventLoopMonitor) {
+                this.stopEventLoopMonitor();
+                this.stopEventLoopMonitor = null;
+            }
+            setHttpMetricsObserver(null);
 
             if (this.orderBookWs) {
                 try {
@@ -1303,6 +1369,12 @@ export class BotRunner {
             if (!target?.enabled) return Promise.resolve();
 
             this.orderBookWs?.subscribeAssets([trade.assetAddress || trade.conditionId]);
+            if (trade.detectedAt > 0) {
+                latencyTelemetry.recordDuration(
+                    "detectionLagMs",
+                    Math.max(0, Date.now() - trade.detectedAt)
+                );
+            }
 
             console.log(
                 `\n[Signal] Trade détecté pour ${target.alias} sur ${trade.source} : ${trade.side} ${trade.sizeShares} parts @ ${trade.price.toFixed(3)} USDC`
@@ -1373,6 +1445,10 @@ export class BotRunner {
         this.isMonitoringExits = true;
         try {
             const result = await monitorExitsUseCase.execute();
+            const openAssetIds = monitorExitsUseCase.getOpenPositionAssetIds();
+            if (openAssetIds.length > 0) {
+                this.orderBookWs?.subscribeAssets(openAssetIds);
+            }
             if (result.exitedCount > 0) {
                 this.botLogger?.info(
                     "EXIT_MONITOR_EXECUTED",

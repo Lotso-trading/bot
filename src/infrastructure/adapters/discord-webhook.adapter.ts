@@ -12,6 +12,71 @@ import type { DiscordWebhookConfig, INotifierPort } from "../../domain/ports/not
 export type { DiscordWebhookConfig };
 
 const DISCORD_WEBHOOK_URL_REGEX = /https:\/\/discord(?:app)?\.com\/api\/webhooks\/[^\s"'`)]+/gi;
+const MAX_QUEUE_SIZE = 50;
+const MAX_RETRIES = 2;
+const MIN_RETRY_AFTER_MS = 100;
+const MAX_RETRY_AFTER_MS = 10_000;
+const DEFAULT_RETRY_AFTER_MS = 1_000;
+const REQUEST_TIMEOUT_MS = 4_000;
+
+interface QueuedWebhookItem {
+    readonly payload: DiscordWebhookPayload;
+    readonly resolve: () => void;
+}
+
+interface WebhookQueueState {
+    readonly items: QueuedWebhookItem[];
+    draining: boolean;
+}
+
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function clampRetryAfterMs(ms: number): number {
+    if (!Number.isFinite(ms)) {
+        return DEFAULT_RETRY_AFTER_MS;
+    }
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, Math.round(ms)));
+}
+
+async function cancelResponseBody(res: Response | undefined): Promise<void> {
+    if (res?.body && !res.bodyUsed) {
+        await res.body.cancel().catch(() => {});
+    }
+}
+
+async function parseRetryAfterMs(res: Response): Promise<number> {
+    const headerValue = res.headers?.get?.("retry-after")?.trim();
+    if (headerValue && headerValue.length > 0) {
+        const seconds = Number(headerValue);
+        if (Number.isFinite(seconds)) {
+            await cancelResponseBody(res);
+            return clampRetryAfterMs(seconds * 1000);
+        }
+        const dateMs = Date.parse(headerValue);
+        if (Number.isFinite(dateMs)) {
+            await cancelResponseBody(res);
+            return clampRetryAfterMs(dateMs - Date.now());
+        }
+    }
+
+    const contentType = res.headers?.get?.("content-type")?.toLowerCase() ?? "";
+    if (contentType.includes("application/json") && typeof res.json === "function") {
+        try {
+            const body = (await res.json()) as { retry_after?: unknown } | null;
+            if (body && typeof body.retry_after === "number" && Number.isFinite(body.retry_after)) {
+                return clampRetryAfterMs(body.retry_after * 1000);
+            }
+        } catch (_err: unknown) {
+            // Repli sur le délai par défaut
+        }
+    } else {
+        await cancelResponseBody(res);
+    }
+
+    return DEFAULT_RETRY_AFTER_MS;
+}
 
 function sanitizeWebhookError(err: unknown, targetUrl: string): string {
     const rawMsg = err instanceof Error ? err.message : String(err);
@@ -36,6 +101,7 @@ export class DiscordWebhookAdapter implements INotifierPort {
     private sellWebhookUrl?: string;
     private autoRedeemWebhookUrl?: string;
     private readonly fetcher: typeof fetch;
+    private readonly queues = new Map<string, WebhookQueueState>();
 
     constructor(options?: DiscordWebhookConfig | string, fetcher: typeof fetch = fetch) {
         this.fetcher = fetcher;
@@ -358,19 +424,102 @@ export class DiscordWebhookAdapter implements INotifierPort {
         await this.dispatch(targetUrl, payload);
     }
 
-    private async dispatch(url: string, payload: DiscordWebhookPayload): Promise<void> {
+    private dispatch(url: string, payload: DiscordWebhookPayload): Promise<void> {
+        let state = this.queues.get(url);
+        if (!state) {
+            state = { items: [], draining: false };
+            this.queues.set(url, state);
+        }
+        const queue = state;
+
+        if (queue.items.length >= MAX_QUEUE_SIZE) {
+            const dropped = queue.items.shift();
+            dropped?.resolve();
+            console.warn(
+                `[DiscordWebhook] File d'attente saturée (${MAX_QUEUE_SIZE}), alerte la plus ancienne ignorée.`
+            );
+        }
+
+        return new Promise<void>((resolve) => {
+            queue.items.push({ payload, resolve });
+            if (!queue.draining) {
+                queue.draining = true;
+                void this.drainQueue(url, queue);
+            }
+        });
+    }
+
+    private async drainQueue(url: string, state: WebhookQueueState): Promise<void> {
         try {
-            await this.fetcher(url, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(payload),
-                signal: AbortSignal.timeout(4000),
-            });
+            while (state.items.length > 0) {
+                const item = state.items.shift();
+                if (!item) {
+                    continue;
+                }
+                try {
+                    await this.sendWithRetry(url, item.payload);
+                } finally {
+                    item.resolve();
+                }
+            }
+        } finally {
+            state.draining = false;
+            if (state.items.length === 0) {
+                this.queues.delete(url);
+            } else {
+                state.draining = true;
+                void this.drainQueue(url, state);
+            }
+        }
+    }
+
+    private async sendWithRetry(url: string, payload: DiscordWebhookPayload): Promise<void> {
+        let serializedBody: string;
+        try {
+            serializedBody = JSON.stringify(payload);
         } catch (err: unknown) {
             console.warn(
-                "[DiscordWebhook] Échec d'envoi du webhook Discord:",
+                "[DiscordWebhook] Échec de sérialisation du webhook Discord:",
                 sanitizeWebhookError(err, url)
             );
+            return;
+        }
+
+        for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+            try {
+                const res = await this.fetcher(url, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: serializedBody,
+                    signal: controller.signal,
+                });
+
+                if (!res || res.status !== 429) {
+                    await cancelResponseBody(res);
+                    return;
+                }
+
+                if (attempt >= MAX_RETRIES) {
+                    await cancelResponseBody(res);
+                    console.warn(
+                        `[DiscordWebhook] Rate limit Discord (429) persistant après ${MAX_RETRIES + 1} tentatives.`
+                    );
+                    return;
+                }
+
+                const delayMs = await parseRetryAfterMs(res);
+                await sleep(delayMs);
+            } catch (err: unknown) {
+                console.warn(
+                    "[DiscordWebhook] Échec d'envoi du webhook Discord:",
+                    sanitizeWebhookError(err, url)
+                );
+                return;
+            } finally {
+                clearTimeout(timer);
+            }
         }
     }
 }
