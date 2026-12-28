@@ -4,8 +4,8 @@ import {
     type DetectedTrade,
     type ExecutedTrade,
     type OpenPosition,
-    resolveEffectiveTargetRules,
     type RiskConfig,
+    resolveEffectiveTargetRules,
     type TargetTrader,
 } from "@lotso-trading/shared";
 import { encodeAbiParameters } from "viem";
@@ -16,7 +16,6 @@ import type { IApiClientPort } from "../src/domain/ports/api-client.port.ts";
 import type { IExecutorPort, PendingMakerOrder } from "../src/domain/ports/executor.port.ts";
 import type { INotifierPort } from "../src/domain/ports/notifier.port.ts";
 import { ClobOrderBookWsAdapter } from "../src/infrastructure/adapters/clob-orderbook-ws.adapter.ts";
-import { PolymarketClobAdapter } from "../src/infrastructure/adapters/polymarket-clob.adapter.ts";
 import {
     ORDER_FILLED_TOPIC_V2,
     PolygonRpcTrackerAdapter,
@@ -25,6 +24,7 @@ import {
     type TokenMarketMetadata,
     type WatchEventParamsLike,
 } from "../src/infrastructure/adapters/polygon-rpc-tracker.adapter.ts";
+import { PolymarketClobAdapter } from "../src/infrastructure/adapters/polymarket-clob.adapter.ts";
 
 const WHALE_ADDR = "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e";
 const OTHER_USER = "0x4444444444444444444444444444444444444444";

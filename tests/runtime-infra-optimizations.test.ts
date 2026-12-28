@@ -308,15 +308,10 @@ Deno.test("http-client - setHttpMetricsObserver observe OK/non-OK/erreurs et ava
             events.push(info);
         });
 
-        assertEquals(
-            await fetchJson<{ ok: boolean }>("https://api.lotso.internal:8443/ok"),
-            { ok: true }
-        );
-        await assertRejects(
-            () => fetchJson("https://data.polymarket.com/bad"),
-            Error,
-            "HTTP 404"
-        );
+        assertEquals(await fetchJson<{ ok: boolean }>("https://api.lotso.internal:8443/ok"), {
+            ok: true,
+        });
+        await assertRejects(() => fetchJson("https://data.polymarket.com/bad"), Error, "HTTP 404");
         await assertRejects(
             () => fetchJson("http://user:pass@127.0.0.1:3000/err"),
             Error,
@@ -341,10 +336,9 @@ Deno.test("http-client - setHttpMetricsObserver observe OK/non-OK/erreurs et ava
         setHttpMetricsObserver(() => {
             throw new Error("observer crash");
         });
-        assertEquals(
-            await fetchJson<{ ok: boolean }>("https://api.lotso.internal:8443/ok"),
-            { ok: true }
-        );
+        assertEquals(await fetchJson<{ ok: boolean }>("https://api.lotso.internal:8443/ok"), {
+            ok: true,
+        });
     } finally {
         setHttpMetricsObserver(null);
         globalThis.fetch = origFetch;

@@ -100,13 +100,8 @@ export function closeSharedHttpClient(): void {
  * Maintient les sockets TLS/HTTP keep-alive chauds via des requêtes `GET` légères périodiques
  * avant l'expiration `poolIdleTimeout: 60_000`. Retourne une fonction `stop()` idempotente.
  */
-export function startHttpKeepAliveWarmup(
-    urls: readonly string[],
-    intervalMs = 45_000
-): () => void {
-    const targets = Array.from(
-        new Set(urls.map((u) => u.trim()).filter((u) => u.length > 0))
-    );
+export function startHttpKeepAliveWarmup(urls: readonly string[], intervalMs = 45_000): () => void {
+    const targets = Array.from(new Set(urls.map((u) => u.trim()).filter((u) => u.length > 0)));
     if (targets.length === 0) {
         return () => {};
     }

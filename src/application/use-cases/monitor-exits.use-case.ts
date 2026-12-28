@@ -318,11 +318,7 @@ export class MonitorExitsUseCase {
             await this.apiClient.recordTrade(executed);
             this.removeOpenPosition(tokenId, pos.id);
 
-            if (
-                target &&
-                rules.notifications.discordEnabled &&
-                rules.notifications.notifyOnSell
-            ) {
+            if (target && rules.notifications.discordEnabled && rules.notifications.notifyOnSell) {
                 void this.notifier
                     .sendSellAlert(
                         executed,

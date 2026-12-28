@@ -496,7 +496,7 @@ export class DiscordWebhookAdapter implements INotifierPort {
                     signal: controller.signal,
                 });
 
-                if (!res || res.status !== 429) {
+                if (res?.status !== 429) {
                     await cancelResponseBody(res);
                     return;
                 }
