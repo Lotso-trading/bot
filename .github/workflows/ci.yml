@@ -170,38 +170,56 @@ jobs:
             github_token=${{ secrets.GH_TOKEN || secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
 
   deploy:
-    name: Deploy to Production
+    name: Dispatch deploy to hetzner-infra
     needs: [release, build-and-push]
-    if: github.ref_name == 'main' && needs.release.outputs.new_release_published == 'true'
-    uses: Lotso-trading/lotso-core/.github/workflows/ssh-deploy-template.yml@main
-    with:
-      app_name: "bot"
-      deploy_path: "/opt/copy-trading"
-      commands: |
-        IMAGE_TAG="ghcr.io/lotso-trading/bot:${{ needs.release.outputs.new_release_version }}"
-        if ! docker pull "$IMAGE_TAG"; then
-          if [ -n "${GHCR_TOKEN:-}" ]; then
-            TMP_DOCKER_CFG=$(mktemp -d)
-            trap 'rm -rf "$TMP_DOCKER_CFG"' EXIT
-            export DOCKER_CONFIG="$TMP_DOCKER_CFG"
-            printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "${GHCR_ACTOR:-github-actions}" --password-stdin
-            docker pull "$IMAGE_TAG"
-          else
+    if: github.ref_name == 'main' && needs.release.outputs.new_release_published == 'true' && vars.HETZNER_DISPATCH_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Trigger centralized hetzner-infra deployment
+        env:
+          DISPATCH_TOKEN: ${{ secrets.HETZNER_INFRA_DISPATCH_TOKEN }}
+          TARGET_STACK: "lotso"
+          TARGET_SERVICE: "bot"
+          TARGET_VERSION: ${{ needs.release.outputs.new_release_version }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${DISPATCH_TOKEN}" ]]; then
+            echo "ERROR: Missing secret HETZNER_INFRA_DISPATCH_TOKEN." >&2
             exit 1
           fi
-        fi
-        if [ ! -f docker-compose.swarm.yml ]; then
-          curl -fsSL "https://raw.githubusercontent.com/Lotso-trading/lotso-core/main/docker-compose.swarm.yml" -o docker-compose.swarm.yml
-        fi
-        sed -i "s|image:.*lotso-trading/bot.*|image: $IMAGE_TAG|g" docker-compose.swarm.yml
-        set -a
-        [ -f .env ] && . ./.env
-        set +a
-        docker stack deploy -c docker-compose.swarm.yml lotso --with-registry-auth
-        echo "=== État des services Docker Swarm ==="
-        docker service ls
-        docker image prune -f
-    secrets: inherit
+
+          PAYLOAD="$(jq -n \
+            --arg stack "${TARGET_STACK}" \
+            --arg service "${TARGET_SERVICE}" \
+            --arg version "${TARGET_VERSION}" \
+            '{event_type: "deploy-service", client_payload: {stack: $stack, service: $service, version: $version}}')"
+
+          RESP_FILE="$(mktemp)"
+          trap 'rm -f -- "${RESP_FILE}"' EXIT
+
+          if ! HTTP_CODE="$(curl -sS --fail-with-body -X POST \
+            -o "${RESP_FILE}" \
+            -w '%{http_code}' \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD}" \
+            "https://api.github.com/repos/LeGrizzly/hetzner-infra/dispatches")"; then
+            echo "ERROR: repository_dispatch curl request failed (HTTP ${HTTP_CODE:-unknown})." >&2
+            cat "${RESP_FILE}" >&2 || true
+            exit 1
+          fi
+
+          if [[ "${HTTP_CODE}" != "204" ]]; then
+            echo "ERROR: repository_dispatch returned unexpected HTTP status ${HTTP_CODE}." >&2
+            cat "${RESP_FILE}" >&2 || true
+            exit 1
+          fi
+
+          echo "Dispatched deploy-service for ${TARGET_STACK}/${TARGET_SERVICE}@${TARGET_VERSION} (HTTP ${HTTP_CODE})."
 
   summary:
     name: Deployment Summary
