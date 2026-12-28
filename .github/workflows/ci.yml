@@ -39,7 +39,7 @@ jobs:
         with:
           repository: Lotso-trading/shared
           path: repo/packages/shared
-          ref: ${{ github.ref_name == 'main' && 'main' || 'develop' }}
+          ref: ${{ (github.ref_name == 'main' || github.base_ref == 'main') && 'main' || 'develop' }}
 
       - name: Configure GitHub Packages Authentication
         env:
