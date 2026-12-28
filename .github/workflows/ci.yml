@@ -39,7 +39,7 @@ jobs:
         with:
           repository: Lotso-trading/shared
           path: repo/packages/shared
-          ref: ${{ github.ref_name == 'main' && 'main' || 'develop' }}
+          ref: ${{ (github.ref_name == 'main' || github.base_ref == 'main') && 'main' || 'develop' }}
 
       - name: Configure GitHub Packages Authentication
         env:
@@ -172,7 +172,7 @@ jobs:
   deploy:
     name: Dispatch deploy to hetzner-infra
     needs: [release, build-and-push]
-    if: github.ref_name == 'main' && needs.release.outputs.new_release_published == 'true'
+    if: github.ref_name == 'main' && needs.release.outputs.new_release_published == 'true' && vars.HETZNER_DISPATCH_ENABLED == 'true'
     runs-on: ubuntu-24.04
     permissions: {}
     steps:

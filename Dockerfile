@@ -3,6 +3,8 @@ FROM denoland/deno:2.9.8
 
 ENV DENO_DIR=/deno-dir
 
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 COPY deno.json .npmrc ./
