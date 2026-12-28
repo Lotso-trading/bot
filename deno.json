@@ -1,7 +1,7 @@
 {
     "name": "@lotso-trading/bot",
-    "version": "BETA",
-    "build": "5",
+    "version": "1.3.1",
+    "build": "1",
     "exports": "./src/main.ts",
     "imports": {
         "@lotso-trading/shared": "npm:@lotso-trading/shared@1.2.1",
