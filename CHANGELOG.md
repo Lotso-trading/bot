@@ -1,3 +1,9 @@
+## [1.3.1](https://github.com/Lotso-trading/bot/compare/v1.3.0...v1.3.1) (2026-12-28)
+
+### 🐛 Bug Fixes
+
+* **security:** upgrade Debian OS packages and guard hetzner-infra dispatch ([40d2285](https://github.com/Lotso-trading/bot/commit/40d2285fddaaf862355459016996776a1a813cc8))
+
 ## [1.3.0](https://github.com/Lotso-trading/bot/compare/v1.2.0...v1.3.0) (2026-12-20)
 
 ### ✨ Features
