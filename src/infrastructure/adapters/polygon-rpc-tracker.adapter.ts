@@ -37,6 +37,15 @@ export const ORDER_FILLED_TOPIC_V2 =
 export const ORDER_FILLED_TOPIC_V1 =
     "0xd0a08e8c493f9c94f29311604c9de1b4e8c8d4c06bd0c789af57f2d65bfec0f6" as const;
 
+/**
+ * Contrats exchange Polymarket V2 additionnels émettant `OrderFilled` avec le même ABI V2
+ * mais absents des champs `ctfExchangeAddress` / `negRiskExchangeAddress` par défaut.
+ * Vérifié on-chain : `0xe333...` portait ~90 % des fills récents (89/99 logs sur 40 tx).
+ */
+export const DEFAULT_ADDITIONAL_EXCHANGE_ADDRESSES = [
+    "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+] as const;
+
 export const ORDER_FILLED_TOPICS = [ORDER_FILLED_TOPIC_V2, ORDER_FILLED_TOPIC_V1] as const;
 
 export const ORDER_FILLED_V2_EVENT = parseAbiItem(
@@ -132,6 +141,7 @@ export interface PublicClientLike {
 
 export interface PolygonRpcTrackerOptions {
     readonly negRiskExchangeAddress?: string;
+    readonly additionalExchangeAddresses?: readonly string[];
     readonly gammaApiUrl?: string;
     readonly clobApiUrl?: string;
     readonly extraWsRpcUrls?: readonly string[];
@@ -484,6 +494,12 @@ export class PolygonRpcTrackerAdapter implements ITrackerPort {
         if (primary) normalizedExchanges.add(primary);
         const negRisk = normalizeAddress(options?.negRiskExchangeAddress);
         if (negRisk) normalizedExchanges.add(negRisk);
+        const additional =
+            options?.additionalExchangeAddresses ?? DEFAULT_ADDITIONAL_EXCHANGE_ADDRESSES;
+        for (const extra of additional) {
+            const normalizedExtra = normalizeAddress(extra);
+            if (normalizedExtra) normalizedExchanges.add(normalizedExtra);
+        }
 
         this.exchangeAddressSet = normalizedExchanges;
         this.exchangeAddresses = Array.from(normalizedExchanges) as `0x${string}`[];

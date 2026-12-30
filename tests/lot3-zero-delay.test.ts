@@ -6,6 +6,7 @@ import {
     type ClobWsClientLike,
 } from "../src/infrastructure/adapters/clob-orderbook-ws.adapter.ts";
 import {
+    DEFAULT_ADDITIONAL_EXCHANGE_ADDRESSES,
     decodeOrderFilledLog,
     ORDER_FILLED_TOPIC_V1,
     ORDER_FILLED_TOPIC_V2,
@@ -356,11 +357,12 @@ Deno.test("PolygonRpcTrackerAdapter - filtrage watchEvent, rebind updateTargets,
         return Promise.resolve();
     });
 
-    // 4 souscriptions typées : V2 maker/taker + V1 maker/taker sur CTF + NegRisk
+    // 4 souscriptions typées : V2 maker/taker + V1 maker/taker sur CTF + NegRisk + exchanges V2 additionnels (0xe333...)
     assertEquals(watchCalls.length, 4);
     assertEquals(watchCalls[0]?.address, [
         EXCHANGE_V2.toLowerCase() as `0x${string}`,
         NEG_RISK_V2.toLowerCase() as `0x${string}`,
+        ...DEFAULT_ADDITIONAL_EXCHANGE_ADDRESSES,
     ]);
     assertEquals("maker" in (watchCalls[0]?.args ?? {}), true);
     assertEquals("taker" in (watchCalls[1]?.args ?? {}), true);
