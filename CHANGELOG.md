@@ -1,3 +1,9 @@
+## [1.4.0](https://github.com/Lotso-trading/bot/compare/v1.3.1...v1.4.0) (2026-12-30)
+
+### ✨ Features
+
+* **bot:** release develop into main (Polygon RPC ABI, exit monitor, CLOB WS & WHALE_SELL slippage) ([#8](https://github.com/Lotso-trading/bot/issues/8)) ([f26c36d](https://github.com/Lotso-trading/bot/commit/f26c36d6de12771053c42fcf597794b2d965597b))
+
 ## [1.3.1](https://github.com/Lotso-trading/bot/compare/v1.3.0...v1.3.1) (2026-12-28)
 
 ### 🐛 Bug Fixes
