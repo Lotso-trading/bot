@@ -652,15 +652,21 @@ export class PolymarketClobAdapter implements IExecutorPort {
             );
         }
 
+        const recordedTargetPrice =
+            options?.targetPrice && options.targetPrice > 0 ? options.targetPrice : marketPrice;
+        const floorReferencePrice =
+            options?.minPriceReference && options.minPriceReference > 0
+                ? options.minPriceReference
+                : recordedTargetPrice;
         let minPrice: number | undefined;
         if (
             options?.maxSlippagePercent !== undefined &&
             Number.isFinite(options.maxSlippagePercent) &&
             options.maxSlippagePercent >= 0 &&
-            marketPrice > 0
+            floorReferencePrice > 0
         ) {
             minPrice = ceilPriceToTick(
-                marketPrice * (1 - options.maxSlippagePercent / 100),
+                floorReferencePrice * (1 - options.maxSlippagePercent / 100),
                 options?.tickSize ?? options?.orderBookSnapshot?.tickSize
             );
         }
@@ -701,7 +707,7 @@ export class PolymarketClobAdapter implements IExecutorPort {
             1,
             Math.max(0, Number((actualProceeds / actualShares).toFixed(6)))
         );
-        const targetPrice = Math.min(1, Math.max(0, marketPrice));
+        const targetPrice = Math.min(1, Math.max(0, recordedTargetPrice));
         const slippagePercent =
             targetPrice > 0 ? ((targetPrice - executedPrice) / targetPrice) * 100 : 0;
         const txHash = response.transactionsHashes?.find((h) => h.length > 0);

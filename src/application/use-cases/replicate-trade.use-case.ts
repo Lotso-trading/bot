@@ -313,7 +313,10 @@ export class ReplicateTradeUseCase {
                     target.address,
                     {
                         maxSlippagePercent: effectiveRules.maxSlippagePercent,
-                        targetPrice: currentPrice,
+                        // Mesure le vrai écart face au prix de la baleine tout en exécutant
+                        // autour du bestBid pour ne pas rester bloqué sur un retournement.
+                        targetPrice: trade.price,
+                        minPriceReference: currentPrice,
                         // FAK (Fill-And-Kill) : toutes les sorties restent immédiates pour sécuriser la liquidité.
                         orderType: "FAK",
                         exitReason: "WHALE_SELL",
@@ -330,6 +333,11 @@ export class ReplicateTradeUseCase {
                     whaleShares: executedRaw.whaleShares ?? trade.sizeShares,
                     whaleSizeUsdc: executedRaw.whaleSizeUsdc ?? trade.sizeUsdc,
                 };
+                if (executed.slippagePercent > effectiveRules.maxSlippagePercent) {
+                    console.warn(
+                        `[ReplicateTrade] Slippage VENTE élevé pour ${target.alias} : baleine=${trade.price.toFixed(4)}, exécuté=${executed.executedPrice.toFixed(4)} (${executed.slippagePercent >= 0 ? "+" : ""}${executed.slippagePercent.toFixed(2)}% > seuil +${effectiveRules.maxSlippagePercent.toFixed(2)}%)`
+                    );
+                }
 
                 await Promise.all([
                     this.apiClient.recordTrade(executed),

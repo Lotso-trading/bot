@@ -347,3 +347,151 @@ Deno.test("PolymarketClobAdapter - applique floorPriceToTick sur BUY et ceilPric
         "CLOB_REJECTION"
     );
 });
+
+Deno.test("WHALE_SELL Option A - exécute autour du bestBid tout en mesurant le vrai slippage face au prix baleine", async () => {
+    const pos: OpenPosition = {
+        id: "pos-whale-sell-1",
+        conditionId: "0xef4a879c31da19e9ec9959c0de93e5bb65c679d6c55e6e958121af0710125739",
+        assetAddress: "123456789012345678901234567890",
+        marketSlug: "wjc-fin-usa",
+        marketQuestion: "World Juniors: Finland U20 vs. USA U20",
+        outcomeLabel: "USA U20",
+        status: "OPEN",
+        totalShares: 15.91,
+        avgEntryPrice: 0.629,
+        totalInvestedUsdc: 10,
+        currentMarketPrice: 0.227,
+        currentMarketValueUsdc: 3.61,
+        unrealizedPnlUsdc: -6.39,
+        unrealizedPnlPercent: -63.9,
+        targetAddress: "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e",
+        openedAt: Date.now() - 10_000,
+        updatedAt: Date.now(),
+    };
+    const book = parseOrderBookSnapshot(
+        {
+            tick_size: "0.001",
+            bids: [{ price: "0.227", size: "100" }],
+            asks: [{ price: "0.240", size: "100" }],
+        },
+        pos.assetAddress
+    );
+
+    // 1. ReplicateTradeUseCase + DryRunExecutorAdapter : exécute à 0.227, enregistre targetPrice=0.600 & slip=+62.1667%
+    const recorded: ExecutedTrade[] = [];
+    const dry = new DryRunExecutorAdapter("https://clob.test", 100);
+    const apiClient: IApiClientPort = {
+        getActiveTargets: () => Promise.resolve([]),
+        getBotConfig: () =>
+            Promise.resolve({
+                ...DEFAULT_RISK_CONFIG,
+                isBotRunning: true,
+                dryRun: true,
+                copySellOrders: true,
+                maxSlippagePercent: 5,
+            }),
+        getOpenPosition: () => Promise.resolve(pos),
+        getAllOpenPositions: () => Promise.resolve([pos]),
+        getMetrics: () =>
+            Promise.resolve({
+                realizedPnlUsdc: 0,
+                dailyRealizedPnlUsdc: 0,
+                peakRealizedPnlUsdc: 0,
+                initialCapitalUsdc: 100,
+                availableCashUsdc: 100,
+            }),
+        recordTrade: (t) => {
+            recorded.push(t);
+            return Promise.resolve(t);
+        },
+        recordWhaleTrade: () => Promise.resolve(null),
+        sendHeartbeat: () => Promise.resolve(),
+        sendShutdown: () => Promise.resolve(),
+    };
+    const notifier: INotifierPort = {
+        sendBuyAlert: () => Promise.resolve(),
+        sendSellAlert: () => Promise.resolve(),
+        sendRejectionAlert: () => Promise.resolve(),
+        sendErrorAlert: () => Promise.resolve(),
+    };
+    const exec: IExecutorPort = {
+        getAvailableBalanceUsdc: () => Promise.resolve(100),
+        getCurrentBestPrice: () => Promise.resolve(0.227),
+        getOrderBookSnapshot: () => Promise.resolve(book),
+        executeBuy: (t, s, o) => dry.executeBuy(t, s, o),
+        executeSell: (p, sh, mp, addr, o) => dry.executeSell(p, sh, mp, addr, o),
+    };
+    const useCase = new ReplicateTradeUseCase(apiClient, exec, notifier);
+    const sell = await useCase.execute(
+        makeTrade({
+            id: "dt-whale-sell",
+            side: "SELL",
+            price: 0.6,
+            sizeShares: 1000,
+            sizeUsdc: 600,
+        }),
+        makeTarget()
+    );
+    assertEquals(sell?.status, "FILLED");
+    assertEquals(sell?.targetPrice, 0.6);
+    assertEquals(sell?.executedPrice, 0.227);
+    assertEquals(sell?.slippagePercent, 62.1667);
+    assertEquals(recorded[0]?.targetPrice, 0.6);
+    assertEquals(recorded[0]?.slippagePercent, 62.1667);
+
+    // 2. Sans minPriceReference (ex. RESOLVED_WIN hybride minHybridPrice=0.99), le garde-fou bloque toujours
+    await assertRejects(
+        () =>
+            dry.executeSell(pos, 10, 0.5, pos.targetAddress, {
+                maxSlippagePercent: 0,
+                targetPrice: 0.99,
+            }),
+        Error,
+        "CLOB_REJECTION"
+    );
+
+    // 3. PolymarketClobAdapter : minPrice calculé depuis minPriceReference (0.227), targetPrice/slippage depuis 0.600
+    const captured: Array<Record<string, unknown>> = [];
+    const mockClient = {
+        account: {
+            signer: "0x0553E3e4cc3a66077F251A23A8742aE9231ae12B",
+            wallet: "0x389baa41824c3d49e9dc9318c16461169a1f9cb9",
+            walletType: 3,
+        },
+        fetchPrice: () => Promise.resolve("0.227"),
+        placeMarketOrder: (req: unknown) => {
+            captured.push(req as Record<string, unknown>);
+            return Promise.resolve({
+                ok: true as const,
+                orderId: "ord_whale_sell" as never,
+                status: OrderPostStatus.MATCHED,
+                makingAmount: "10.00" as never,
+                takingAmount: "2.27" as never,
+                transactionsHashes: [],
+                tradeIds: [],
+            });
+        },
+    };
+    const clob = new PolymarketClobAdapter(
+        "https://clob.test",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        1,
+        undefined,
+        undefined,
+        undefined,
+        {
+            clientFactory: () => Promise.resolve(mockClient),
+            balanceFetcher: () => Promise.resolve({ balance: "10000000", allowances: {} }),
+        }
+    );
+    const liveSell = await clob.executeSell(pos, 10, 0.227, pos.targetAddress, {
+        maxSlippagePercent: 5,
+        targetPrice: 0.6,
+        minPriceReference: 0.227,
+        tickSize: 0.001,
+    });
+    assertEquals(captured[0]?.minPrice, 0.216); // ceil(0.227 * 0.95, 0.001) = 0.216
+    assertEquals(liveSell.targetPrice, 0.6);
+    assertEquals(liveSell.executedPrice, 0.227);
+    assertEquals(Math.round(liveSell.slippagePercent * 100) / 100, 62.17);
+});

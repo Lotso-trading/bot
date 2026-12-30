@@ -11,6 +11,7 @@ export interface ExecutionOptions {
     maxSlippagePercent?: number;
     maxNegativeSlippagePercent?: number;
     targetPrice?: number;
+    minPriceReference?: number;
     orderType?: OrderExecutionType;
     makerPostOnly?: boolean;
     makerPriceOffsetTicks?: number;

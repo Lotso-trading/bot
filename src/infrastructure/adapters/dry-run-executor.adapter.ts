@@ -349,22 +349,27 @@ export class DryRunExecutorAdapter implements IExecutorPort {
         options?: ExecutionOptions
     ): Promise<ExecutedTrade> {
         const book = options?.orderBookSnapshot;
-        const referencePrice =
+        const recordedTargetPrice =
             options?.targetPrice && options.targetPrice > 0 ? options.targetPrice : marketPrice;
+        const floorReferencePrice =
+            options?.minPriceReference && options.minPriceReference > 0
+                ? options.minPriceReference
+                : recordedTargetPrice;
         const tickSize = options?.tickSize ?? book?.tickSize;
         let minAllowedPrice: number | undefined;
         if (
             options?.maxSlippagePercent !== undefined &&
             Number.isFinite(options.maxSlippagePercent) &&
             options.maxSlippagePercent >= 0 &&
-            referencePrice > 0
+            floorReferencePrice > 0
         ) {
             minAllowedPrice = ceilPriceToTick(
-                referencePrice * (1 - options.maxSlippagePercent / 100),
+                floorReferencePrice * (1 - options.maxSlippagePercent / 100),
                 tickSize
             );
             if (marketPrice < minAllowedPrice - 1e-9) {
-                const observedSlippage = ((referencePrice - marketPrice) / referencePrice) * 100;
+                const observedSlippage =
+                    ((floorReferencePrice - marketPrice) / floorReferencePrice) * 100;
                 throw new Error(
                     `CLOB_REJECTION (Slippage vente excessif en simulation: -${observedSlippage.toFixed(2)}% > Max: ${options.maxSlippagePercent.toFixed(2)}%)`
                 );
@@ -397,7 +402,7 @@ export class DryRunExecutorAdapter implements IExecutorPort {
             proceeds = Math.round(sharesToSell * executedPrice * 100) / 100;
         }
 
-        const targetPrice = Math.min(1, Math.max(0, marketPrice));
+        const targetPrice = Math.min(1, Math.max(0, recordedTargetPrice));
         const slippagePercent =
             targetPrice > 0
                 ? Math.round(((targetPrice - executedPrice) / targetPrice) * 100 * 10000) / 10000
