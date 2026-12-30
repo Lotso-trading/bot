@@ -1,3 +1,9 @@
+## [1.5.0](https://github.com/Lotso-trading/bot/compare/v1.4.0...v1.5.0) (2026-12-30)
+
+### ✨ Features
+
+* **tracker:** add support for additional exchange addresses in Polygon RPC ([#9](https://github.com/Lotso-trading/bot/issues/9)) ([bfa2bc7](https://github.com/Lotso-trading/bot/commit/bfa2bc72065c83bc1b99e07320c60ee48d66e7ef))
+
 ## [1.4.0](https://github.com/Lotso-trading/bot/compare/v1.3.1...v1.4.0) (2026-12-30)
 
 ### ✨ Features
