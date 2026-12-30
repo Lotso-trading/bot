@@ -1,21 +1,13 @@
 import {
     type DetectedTrade,
+    evaluateBuyNegativeSlippage,
+    evaluateResolutionHorizon,
     type RiskConfig,
+    resolveEffectiveMaxNegativeSlippagePercent,
+    resolveEffectiveMaxResolutionDays,
     resolveEffectiveTargetRules,
     type TargetTrader,
 } from "@lotso-trading/shared";
-import {
-    evaluateResolutionHorizon,
-    type RiskConfigWithHorizon,
-    resolveEffectiveMaxResolutionDays,
-    type TargetWithHorizon,
-} from "../../common/market-horizon.ts";
-import {
-    evaluateBuyNegativeSlippage,
-    type RiskConfigWithSlippageGuard,
-    resolveEffectiveMaxNegativeSlippagePercent,
-    type TargetWithSlippageGuard,
-} from "../../common/slippage-guard.ts";
 
 export type EvaluationOutcome =
     | { readonly isValid: true; readonly slippagePercent: number }
@@ -28,7 +20,8 @@ export class EvaluateTradeUseCase {
     preValidate(
         trade: DetectedTrade,
         riskConfig: RiskConfig,
-        target?: Partial<TargetTrader> | null
+        target?: Partial<TargetTrader> | null,
+        nowMs = Date.now()
     ): { readonly isValid: true } | { readonly isValid: false; readonly reason: string } {
         // 0. Vérification de validité du conditionId (ne doit pas être une adresse Ethereum de contrat)
         if (
@@ -73,12 +66,20 @@ export class EvaluateTradeUseCase {
             };
         }
 
-        // 1b. Filtre d'horizon maximal (si endDate déjà connue sur le trade)
-        const maxDays = resolveEffectiveMaxResolutionDays(
-            riskConfig as RiskConfigWithHorizon,
-            target as TargetWithHorizon
-        );
-        const horizonCheck = evaluateResolutionHorizon(trade.endDate, maxDays);
+        // 1b. Fraîcheur du signal (si configurée > 0)
+        if (rules.maxSignalAgeSeconds > 0) {
+            const ageMs = Math.max(0, nowMs - trade.detectedAt);
+            if (ageMs > rules.maxSignalAgeSeconds * 1000) {
+                return {
+                    isValid: false,
+                    reason: `SIGNAL_TROP_ANCIEN (Âge signal: ${(ageMs / 1000).toFixed(1)}s > Max: ${rules.maxSignalAgeSeconds}s)`,
+                };
+            }
+        }
+
+        // 1c. Filtre d'horizon maximal (si endDate déjà connue sur le trade)
+        const maxDays = resolveEffectiveMaxResolutionDays(riskConfig, target);
+        const horizonCheck = evaluateResolutionHorizon(trade.endDate, maxDays, nowMs);
         if (!horizonCheck.isValid) {
             return horizonCheck;
         }
@@ -123,8 +124,8 @@ export class EvaluateTradeUseCase {
                 };
             }
             const maxNegativeSlippagePercent = resolveEffectiveMaxNegativeSlippagePercent(
-                riskConfig as RiskConfigWithSlippageGuard,
-                target as TargetWithSlippageGuard
+                riskConfig,
+                target
             );
             const negSlippageCheck = evaluateBuyNegativeSlippage(
                 currentMarketPrice,

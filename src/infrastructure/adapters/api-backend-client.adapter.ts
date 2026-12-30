@@ -1,5 +1,6 @@
 import {
     type BatchWhaleTradeResolutionsInput,
+    type BotMetricsSnapshot,
     type BotRuntimeSecretsConfig,
     type ClosePositionInput,
     type CreateBotLogInput,
@@ -14,40 +15,70 @@ import {
 import type { WhaleSnapshotPayloadItem } from "../../application/use-cases/sync-whale-snapshots.use-case.ts";
 import { BotHmacSigner } from "../../common/bot-hmac.ts";
 import { type FetchJsonOptions, fetchJson } from "../../common/http-client.ts";
-import type { IApiClientPort } from "../../domain/ports/api-client.port.ts";
+import { latencyTelemetry, type TelemetrySnapshot } from "../../common/latency-telemetry.ts";
+import type {
+    ExecutedTradeLookupOptions,
+    IApiClientPort,
+    MarkPriceUpdateItem,
+    OpenPositionLookupOptions,
+    RecordTargetFailureInput,
+} from "../../domain/ports/api-client.port.ts";
 
 const MAX_LOG_BATCH_API_LIMIT = 100;
+const DEFAULT_POSITIONS_CACHE_TTL_MS = 750;
+const DEFAULT_METRICS_CACHE_TTL_MS = 1_000;
+const MAX_EXECUTED_TRADE_CACHE_SIZE = 5_000;
+
+export interface ApiBackendClientOptions {
+    readonly positionsCacheTtlMs?: number;
+    readonly metricsCacheTtlMs?: number;
+}
 
 export class ApiBackendClientAdapter implements IApiClientPort {
     private readonly normalizedBaseUrl: string;
     private readonly hmacSigner: BotHmacSigner;
+    private readonly positionsCacheTtlMs: number;
+    private readonly metricsCacheTtlMs: number;
     private lastKnownPositionsByMode = new Map<"all" | "true" | "false", OpenPosition[]>();
     private lastKnownTargets: TargetTrader[] = [];
     private cachedBotConfig: { value: RiskConfig; fetchedAt: number } | null = null;
+    private positionsCache = new Map<
+        "all" | "true" | "false",
+        { value: OpenPosition[]; fetchedAt: number }
+    >();
+    private metricsCache = new Map<
+        "default" | "true" | "false",
+        { value: BotMetricsSnapshot; fetchedAt: number }
+    >();
+    private positionsCacheEpoch = 0;
+    private metricsCacheEpoch = 0;
+    private executedTradePositiveCache = new Set<string>();
     private wsConfigSynced = false;
     private targetsInFlight: Promise<TargetTrader[]> | null = null;
     private configInFlight: Promise<RiskConfig> | null = null;
     private positionsInFlight = new Map<"all" | "true" | "false", Promise<OpenPosition[]>>();
     private metricsInFlight = new Map<
         "default" | "true" | "false",
-        Promise<{
-            realizedPnlUsdc: number;
-            dailyRealizedPnlUsdc?: number;
-            peakRealizedPnlUsdc?: number;
-            availableCashUsdc?: number;
-            initialCapitalUsdc?: number;
-            totalSettledPayoutUsdc?: number;
-        } | null>
+        Promise<BotMetricsSnapshot | null>
     >();
 
     constructor(
         baseUrl: string,
         botApiKey?: string,
         private readonly configCacheTtlMs = 5_000,
-        private readonly wsConfigCacheTtlMs = 60_000
+        private readonly wsConfigCacheTtlMs = 60_000,
+        options?: ApiBackendClientOptions
     ) {
         this.normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, "");
         this.hmacSigner = new BotHmacSigner(botApiKey);
+        this.positionsCacheTtlMs = Math.max(
+            0,
+            options?.positionsCacheTtlMs ?? DEFAULT_POSITIONS_CACHE_TTL_MS
+        );
+        this.metricsCacheTtlMs = Math.max(
+            0,
+            options?.metricsCacheTtlMs ?? DEFAULT_METRICS_CACHE_TTL_MS
+        );
     }
 
     setWsConnected(connected: boolean): void {
@@ -66,6 +97,31 @@ export class ApiBackendClientAdapter implements IApiClientPort {
 
     invalidateBotConfigCache(): void {
         this.cachedBotConfig = null;
+    }
+
+    invalidatePositionsCache(): void {
+        this.positionsCacheEpoch++;
+        this.positionsCache.clear();
+        this.positionsInFlight.clear();
+    }
+
+    invalidateMetricsCache(): void {
+        this.metricsCacheEpoch++;
+        this.metricsCache.clear();
+        this.metricsInFlight.clear();
+    }
+
+    private rememberExecutedTrade(key: string): void {
+        if (this.executedTradePositiveCache.has(key)) {
+            return;
+        }
+        if (this.executedTradePositiveCache.size >= MAX_EXECUTED_TRADE_CACHE_SIZE) {
+            const oldestKey = this.executedTradePositiveCache.values().next().value;
+            if (oldestKey !== undefined) {
+                this.executedTradePositiveCache.delete(oldestKey);
+            }
+        }
+        this.executedTradePositiveCache.add(key);
     }
 
     private async fetchSignedJson<T>(url: string, options: FetchJsonOptions = {}): Promise<T> {
@@ -217,6 +273,18 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         }
     }
 
+    async sendTelemetry(snapshot: TelemetrySnapshot): Promise<void> {
+        try {
+            await this.fetchSignedJson(`${this.normalizedBaseUrl}/api/metrics/telemetry`, {
+                method: "POST",
+                body: snapshot,
+                timeoutMs: 3000,
+            });
+        } catch (_err: unknown) {
+            // Non bloquant : la télémétrie ne doit jamais perturber le trading
+        }
+    }
+
     async sendShutdown(): Promise<void> {
         try {
             await this.fetchSignedJson(`${this.normalizedBaseUrl}/api/config/shutdown`, {
@@ -232,11 +300,24 @@ export class ApiBackendClientAdapter implements IApiClientPort {
     async getAllOpenPositions(isDryRun?: boolean): Promise<OpenPosition[]> {
         const modeKey: "all" | "true" | "false" =
             typeof isDryRun === "boolean" ? (isDryRun ? "true" : "false") : "all";
-        const existingInFlight = this.positionsInFlight.get(modeKey);
-        if (existingInFlight) {
-            return await existingInFlight;
+        const cached = this.positionsCache.get(modeKey);
+        if (
+            cached &&
+            this.positionsCacheTtlMs > 0 &&
+            Date.now() - cached.fetchedAt < this.positionsCacheTtlMs
+        ) {
+            latencyTelemetry.increment("apiCacheHits");
+            return cached.value;
         }
 
+        const existingInFlight = this.positionsInFlight.get(modeKey);
+        if (existingInFlight) {
+            latencyTelemetry.increment("apiCacheHits");
+            return await existingInFlight;
+        }
+        latencyTelemetry.increment("apiCacheMisses");
+
+        const reqEpoch = this.positionsCacheEpoch;
         const pending = (async (): Promise<OpenPosition[]> => {
             try {
                 const res = await this.fetchSignedJson<{ success: boolean; data: OpenPosition[] }>(
@@ -249,7 +330,15 @@ export class ApiBackendClientAdapter implements IApiClientPort {
                     }
                 );
                 if (res?.success && Array.isArray(res.data)) {
-                    this.lastKnownPositionsByMode.set(modeKey, res.data);
+                    if (reqEpoch === this.positionsCacheEpoch) {
+                        this.lastKnownPositionsByMode.set(modeKey, res.data);
+                        if (this.positionsCacheTtlMs > 0) {
+                            this.positionsCache.set(modeKey, {
+                                value: res.data,
+                                fetchedAt: Date.now(),
+                            });
+                        }
+                    }
                     return res.data;
                 }
                 return this.lastKnownPositionsByMode.get(modeKey) ?? [];
@@ -260,7 +349,9 @@ export class ApiBackendClientAdapter implements IApiClientPort {
                 );
                 return this.lastKnownPositionsByMode.get(modeKey) ?? [];
             } finally {
-                this.positionsInFlight.delete(modeKey);
+                if (reqEpoch === this.positionsCacheEpoch) {
+                    this.positionsInFlight.delete(modeKey);
+                }
             }
         })();
 
@@ -268,38 +359,56 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         return await pending;
     }
 
-    async getOpenPosition(conditionId: string, isDryRun?: boolean): Promise<OpenPosition | null> {
+    async getOpenPosition(
+        conditionId: string,
+        isDryRun?: boolean,
+        options?: OpenPositionLookupOptions
+    ): Promise<OpenPosition | null> {
         const positions = await this.getAllOpenPositions(isDryRun);
-        return positions.find((p) => p.conditionId === conditionId) || null;
-    }
+        const candidates = positions.filter((p) => p.conditionId === conditionId);
+        if (candidates.length === 0) return null;
 
-    async getMetrics(isDryRun?: boolean): Promise<{
-        realizedPnlUsdc: number;
-        dailyRealizedPnlUsdc?: number;
-        peakRealizedPnlUsdc?: number;
-        availableCashUsdc?: number;
-        initialCapitalUsdc?: number;
-        totalSettledPayoutUsdc?: number;
-    } | null> {
-        const modeKey: "default" | "true" | "false" =
-            typeof isDryRun === "boolean" ? (isDryRun ? "true" : "false") : "default";
-        const existingInFlight = this.metricsInFlight.get(modeKey);
-        if (existingInFlight) {
-            return await existingInFlight;
+        const targetAddr = options?.targetAddress?.trim().toLowerCase();
+        const assetAddr = options?.assetAddress?.trim().toLowerCase();
+
+        // Lorsque la vente provient d'une cible précise, ne jamais liquider la position d'une autre baleine
+        let filtered = targetAddr
+            ? candidates.filter((p) => p.targetAddress.toLowerCase() === targetAddr)
+            : candidates;
+
+        if (assetAddr) {
+            filtered = filtered.filter((p) => p.assetAddress.toLowerCase() === assetAddr);
         }
 
+        return filtered[0] ?? null;
+    }
+
+    async getMetrics(isDryRun?: boolean): Promise<BotMetricsSnapshot | null> {
+        const modeKey: "default" | "true" | "false" =
+            typeof isDryRun === "boolean" ? (isDryRun ? "true" : "false") : "default";
+        const cached = this.metricsCache.get(modeKey);
+        if (
+            cached &&
+            this.metricsCacheTtlMs > 0 &&
+            Date.now() - cached.fetchedAt < this.metricsCacheTtlMs
+        ) {
+            latencyTelemetry.increment("apiCacheHits");
+            return cached.value;
+        }
+
+        const existingInFlight = this.metricsInFlight.get(modeKey);
+        if (existingInFlight) {
+            latencyTelemetry.increment("apiCacheHits");
+            return await existingInFlight;
+        }
+        latencyTelemetry.increment("apiCacheMisses");
+
+        const reqEpoch = this.metricsCacheEpoch;
         const pending = (async () => {
             try {
                 const res = await this.fetchSignedJson<{
                     success: boolean;
-                    data?: {
-                        realizedPnlUsdc: number;
-                        dailyRealizedPnlUsdc?: number;
-                        peakRealizedPnlUsdc?: number;
-                        availableCashUsdc?: number;
-                        initialCapitalUsdc?: number;
-                        totalSettledPayoutUsdc?: number;
-                    };
+                    data?: BotMetricsSnapshot;
                 }>(`${this.normalizedBaseUrl}/api/metrics`, {
                     ...(typeof isDryRun === "boolean"
                         ? { params: { isDryRun: String(isDryRun) } }
@@ -307,13 +416,21 @@ export class ApiBackendClientAdapter implements IApiClientPort {
                     timeoutMs: 5000,
                 });
                 if (res?.success && res.data) {
+                    if (reqEpoch === this.metricsCacheEpoch && this.metricsCacheTtlMs > 0) {
+                        this.metricsCache.set(modeKey, {
+                            value: res.data,
+                            fetchedAt: Date.now(),
+                        });
+                    }
                     return res.data;
                 }
                 return null;
             } catch (_err: unknown) {
                 return null;
             } finally {
-                this.metricsInFlight.delete(modeKey);
+                if (reqEpoch === this.metricsCacheEpoch) {
+                    this.metricsInFlight.delete(modeKey);
+                }
             }
         })();
 
@@ -321,7 +438,22 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         return await pending;
     }
 
-    async hasExecutedTrade(detectedTradeId: string, transactionHash?: string): Promise<boolean> {
+    async hasExecutedTrade(
+        detectedTradeId: string,
+        transactionHash?: string,
+        options?: ExecutedTradeLookupOptions
+    ): Promise<boolean> {
+        const normalizedTarget = options?.targetAddress?.trim().toLowerCase();
+        const normalizedAsset = options?.assetAddress?.trim().toLowerCase();
+        const normalizedTxHash = transactionHash?.trim().toLowerCase();
+        const cacheKey = `${detectedTradeId}|${normalizedTxHash ?? ""}|${normalizedTarget ?? ""}|${normalizedAsset ?? ""}`;
+
+        if (this.executedTradePositiveCache.has(cacheKey)) {
+            latencyTelemetry.increment("apiCacheHits");
+            return true;
+        }
+        latencyTelemetry.increment("apiCacheMisses");
+
         try {
             const res = await this.fetchSignedJson<{
                 success: boolean;
@@ -330,11 +462,17 @@ export class ApiBackendClientAdapter implements IApiClientPort {
                 params: {
                     detectedTradeId,
                     ...(transactionHash ? { transactionHash } : {}),
+                    ...(normalizedTarget ? { targetAddress: normalizedTarget } : {}),
+                    ...(normalizedAsset ? { assetAddress: normalizedAsset } : {}),
                     isDryRun: "false",
                 },
                 timeoutMs: 4000,
             });
-            return Boolean(res?.data?.exists);
+            const exists = Boolean(res?.data?.exists);
+            if (exists) {
+                this.rememberExecutedTrade(cacheKey);
+            }
+            return exists;
         } catch (err: unknown) {
             console.warn(
                 "[ApiClient] Impossible de vérifier l'idempotence anti-doublon:",
@@ -357,6 +495,9 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         } catch (err: unknown) {
             console.warn("[ApiClient] Erreur lors de l'enregistrement du trade sur l'API:", err);
             return trade;
+        } finally {
+            this.invalidatePositionsCache();
+            this.invalidateMetricsCache();
         }
     }
 
@@ -405,6 +546,9 @@ export class ApiBackendClientAdapter implements IApiClientPort {
                 err
             );
             return null;
+        } finally {
+            this.invalidatePositionsCache();
+            this.invalidateMetricsCache();
         }
     }
 
@@ -432,6 +576,9 @@ export class ApiBackendClientAdapter implements IApiClientPort {
                 err
             );
             return null;
+        } finally {
+            this.invalidatePositionsCache();
+            this.invalidateMetricsCache();
         }
     }
 
@@ -499,6 +646,66 @@ export class ApiBackendClientAdapter implements IApiClientPort {
         } catch (err: unknown) {
             console.warn("[ApiClient] Erreur enregistrement snapshots officiels baleines:", err);
             return { upsertedCount: 0, modifiedCount: 0 };
+        }
+    }
+
+    async recordTargetFailure(
+        address: string,
+        input: RecordTargetFailureInput
+    ): Promise<TargetTrader | null> {
+        try {
+            const res = await this.fetchSignedJson<{ success: boolean; data?: TargetTrader }>(
+                `${this.normalizedBaseUrl}/api/targets/bot/${encodeURIComponent(address.toLowerCase())}/circuit-breaker/failure`,
+                {
+                    method: "POST",
+                    body: input,
+                    timeoutMs: 5000,
+                }
+            );
+            return res?.data ?? null;
+        } catch (err: unknown) {
+            console.warn("[ApiClient] Erreur recordTargetFailure:", err);
+            return null;
+        }
+    }
+
+    async recordTargetSuccess(
+        address: string,
+        input: { readonly isDryRun: boolean }
+    ): Promise<TargetTrader | null> {
+        try {
+            const res = await this.fetchSignedJson<{ success: boolean; data?: TargetTrader }>(
+                `${this.normalizedBaseUrl}/api/targets/bot/${encodeURIComponent(address.toLowerCase())}/circuit-breaker/success`,
+                {
+                    method: "POST",
+                    body: input,
+                    timeoutMs: 5000,
+                }
+            );
+            return res?.data ?? null;
+        } catch (err: unknown) {
+            console.warn("[ApiClient] Erreur recordTargetSuccess:", err);
+            return null;
+        }
+    }
+
+    async updatePositionMarkPrices(
+        items: readonly MarkPriceUpdateItem[]
+    ): Promise<{ updatedCount: number }> {
+        if (items.length === 0) return { updatedCount: 0 };
+        try {
+            const res = await this.fetchSignedJson<{
+                success: boolean;
+                data?: { updatedCount: number };
+            }>(`${this.normalizedBaseUrl}/api/positions/mark-prices`, {
+                method: "PATCH",
+                body: { items },
+                timeoutMs: 8000,
+            });
+            return res?.data ?? { updatedCount: 0 };
+        } catch (err: unknown) {
+            console.warn("[ApiClient] Erreur updatePositionMarkPrices:", err);
+            return { updatedCount: 0 };
         }
     }
 }

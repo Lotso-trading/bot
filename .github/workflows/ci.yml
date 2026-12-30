@@ -233,3 +233,57 @@ jobs:
           echo "- **Version:** \`v${{ needs.release.outputs.new_release_version }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **Deploy status:** \`${{ needs.deploy.result }}\`" >> $GITHUB_STEP_SUMMARY
           echo "- **Image:** \`ghcr.io/lotso-trading/bot:${{ needs.release.outputs.new_release_version }}\`" >> $GITHUB_STEP_SUMMARY
+
+  notify-lotso-core:
+    name: Update lotso-core submodule pointer
+    needs: [validate-and-test, release]
+    if: always() && github.event_name == 'push' && (github.ref_name == 'develop' || github.ref_name == 'main') && vars.LOTSO_CORE_DISPATCH_ENABLED == 'true' && needs.validate-and-test.result == 'success' && (needs.release.result == 'success' || needs.release.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Dispatch submodule-updated to lotso-core
+        env:
+          DISPATCH_TOKEN: ${{ secrets.LOTSO_CORE_DISPATCH_TOKEN }}
+          TARGET_SERVICE: "bot"
+          TARGET_PATH: "services/bot"
+          TARGET_BRANCH: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${DISPATCH_TOKEN}" ]]; then
+            echo "ERROR: Missing secret LOTSO_CORE_DISPATCH_TOKEN." >&2
+            exit 1
+          fi
+
+          PAYLOAD="$(jq -n \
+            --arg service "${TARGET_SERVICE}" \
+            --arg path "${TARGET_PATH}" \
+            --arg branch "${TARGET_BRANCH}" \
+            --arg sha "${TARGET_SHA}" \
+            '{event_type: "submodule-updated", client_payload: {service: $service, path: $path, branch: $branch, sha: $sha}}')"
+
+          RESP_FILE="$(mktemp)"
+          trap 'rm -f -- "${RESP_FILE}"' EXIT
+
+          if ! HTTP_CODE="$(curl -sS --fail-with-body -X POST \
+            -o "${RESP_FILE}" \
+            -w '%{http_code}' \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD}" \
+            "https://api.github.com/repos/Lotso-trading/lotso-core/dispatches")"; then
+            echo "ERROR: repository_dispatch curl request failed (HTTP ${HTTP_CODE:-unknown})." >&2
+            cat "${RESP_FILE}" >&2 || true
+            exit 1
+          fi
+
+          if [[ "${HTTP_CODE}" != "204" ]]; then
+            echo "ERROR: repository_dispatch returned unexpected HTTP status ${HTTP_CODE}." >&2
+            cat "${RESP_FILE}" >&2 || true
+            exit 1
+          fi
+
+          echo "Dispatched submodule-updated for ${TARGET_PATH}@${TARGET_SHA:0:7} (HTTP ${HTTP_CODE})."

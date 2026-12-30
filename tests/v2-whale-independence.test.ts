@@ -18,7 +18,10 @@ import { SettlePositionsUseCase } from "../src/application/use-cases/settle-posi
 import type { IApiClientPort } from "../src/domain/ports/api-client.port.ts";
 import type { ExecutionOptions, IExecutorPort } from "../src/domain/ports/executor.port.ts";
 import type { INotifierPort } from "../src/domain/ports/notifier.port.ts";
+import { ApiBackendClientAdapter } from "../src/infrastructure/adapters/api-backend-client.adapter.ts";
 import { DiscordWebhookAdapter } from "../src/infrastructure/adapters/discord-webhook.adapter.ts";
+import { HybridTrackerAdapter } from "../src/infrastructure/adapters/hybrid-tracker.adapter.ts";
+import { PolymarketApiTrackerAdapter } from "../src/infrastructure/adapters/polymarket-api-tracker.adapter.ts";
 
 const CONDITION_ID = "0xef4a879c31da19e9ec9959c0de93e5bb65c679d6c55e6e958121af0710125739";
 const ASSET_ID = "86238856930269158297633894715344370305155758731248529282208377802102469059377";
@@ -1282,4 +1285,543 @@ Deno.test("AutoRedeemUseCase - isole strictement l'auto-redeem simulé en mode g
         txHash: `live_${LIVE_COND.slice(0, 8)}`,
         isDryRun: false,
     });
+});
+
+Deno.test("ReplicateTradeUseCase & ApiBackendClientAdapter - vérifications inter-baleines et isolation des SELL par baleine/outcome", async () => {
+    const ASSET_CLIPPERS = "101010101010101010101010101010";
+    const ASSET_HORNETS = "202020202020202020202020202020";
+    const SHARED_COND = "0x9999888877776666555544443333222211110000999988887777666655554444";
+
+    const whaleA = makeTarget({
+        id: "whale-rn1",
+        address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        alias: "RN1",
+        allowMarketAccumulation: false,
+    });
+    const whaleB = makeTarget({
+        id: "whale-poly",
+        address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        alias: "Po1yamory",
+        allowMarketAccumulation: false,
+    });
+    const whaleC = makeTarget({
+        id: "whale-c",
+        address: "0xcccccccccccccccccccccccccccccccccccccccc",
+        alias: "WhaleC",
+        allowMarketAccumulation: false,
+    });
+
+    const positionsInDb: OpenPosition[] = [
+        makePosition({
+            id: "pos-rn1-clippers",
+            conditionId: SHARED_COND,
+            assetAddress: ASSET_CLIPPERS,
+            outcomeLabel: "Clippers",
+            targetAddress: whaleA.address,
+            totalShares: 20,
+            avgEntryPrice: 0.5,
+            totalInvestedUsdc: 10,
+            isDryRun: true,
+        }),
+    ];
+
+    const origFetch = globalThis.fetch;
+    const filledBuys: ExecutedTrade[] = [];
+    const filledSells: Array<{ posId: string; asset: string; target: string }> = [];
+    const rejections: Array<{ target: string; reason: string }> = [];
+
+    try {
+        // Test réel d'ApiBackendClientAdapter.getOpenPosition sur HTTP simulé
+        globalThis.fetch = (async () =>
+            new Response(JSON.stringify({ success: true, data: positionsInDb }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            })) as typeof globalThis.fetch;
+
+        const realClient = new ApiBackendClientAdapter("http://api:3000", "bot-key");
+        const config: RiskConfig = {
+            ...DEFAULT_RISK_CONFIG,
+            dryRun: true,
+            isBotRunning: true,
+            sizingMode: "FIXED_USDC",
+            fixedTradeAmountUsdc: 10,
+            maxCapPerTradeUsdc: 10,
+            maxExposurePerMarketUsdc: 10,
+            allowMarketAccumulation: false,
+            buyCooldownSeconds: 0,
+            copySellOrders: true,
+        };
+
+        const apiClient: IApiClientPort = {
+            getActiveTargets: () => Promise.resolve([whaleA, whaleB, whaleC]),
+            getBotConfig: () => Promise.resolve(config),
+            getAllOpenPositions: () => Promise.resolve([...positionsInDb]),
+            getOpenPosition: (conditionId, isDryRun, opts) =>
+                realClient.getOpenPosition(conditionId, isDryRun, opts),
+            getMetrics: () =>
+                Promise.resolve({
+                    realizedPnlUsdc: 0,
+                    dailyRealizedPnlUsdc: 0,
+                    peakRealizedPnlUsdc: 0,
+                    availableCashUsdc: 500,
+                    initialCapitalUsdc: 500,
+                }),
+            recordTrade: (t) => {
+                if (t.status === "REJECTED") {
+                    rejections.push({ target: t.targetAddress, reason: t.rejectionReason ?? "" });
+                } else if (t.status === "FILLED" && t.side === "BUY") {
+                    filledBuys.push(t);
+                    positionsInDb.push(
+                        makePosition({
+                            id: `pos-${t.id}`,
+                            conditionId: t.conditionId,
+                            assetAddress: t.assetAddress,
+                            outcomeLabel: t.outcomeLabel ?? "Hornets",
+                            targetAddress: t.targetAddress,
+                            totalShares: t.shares,
+                            avgEntryPrice: t.executedPrice,
+                            totalInvestedUsdc: t.costUsdc,
+                            isDryRun: true,
+                        })
+                    );
+                }
+                return Promise.resolve(t);
+            },
+            sendHeartbeat: () => Promise.resolve(),
+            sendShutdown: () => Promise.resolve(),
+        };
+
+        const executor: IExecutorPort = {
+            getAvailableBalanceUsdc: () => Promise.resolve(500),
+            getCurrentBestPrice: () => Promise.resolve(0.5),
+            executeBuy: (t, sizeUsdc) =>
+                Promise.resolve({
+                    id: `buy-${t.id}`,
+                    detectedTradeId: t.id,
+                    targetAddress: t.targetAddress,
+                    conditionId: t.conditionId,
+                    assetAddress: t.assetAddress,
+                    side: "BUY",
+                    targetPrice: t.price,
+                    executedPrice: 0.5,
+                    slippagePercent: 0,
+                    shares: sizeUsdc / 0.5,
+                    costUsdc: sizeUsdc,
+                    status: "FILLED",
+                    isDryRun: true,
+                    executedAt: Date.now(),
+                }),
+            executeSell: (pos, shares, price, targetAddr) => {
+                filledSells.push({ posId: pos.id, asset: pos.assetAddress, target: targetAddr });
+                return Promise.resolve({
+                    id: `sell-${pos.id}`,
+                    detectedTradeId: "exit",
+                    targetAddress: targetAddr,
+                    conditionId: pos.conditionId,
+                    assetAddress: pos.assetAddress,
+                    side: "SELL",
+                    targetPrice: price,
+                    executedPrice: price,
+                    slippagePercent: 0,
+                    shares,
+                    costUsdc: shares * price,
+                    status: "FILLED",
+                    isDryRun: true,
+                    executedAt: Date.now(),
+                });
+            },
+        };
+
+        const notifier: INotifierPort = {
+            sendBuyAlert: () => Promise.resolve(),
+            sendSellAlert: () => Promise.resolve(),
+            sendRejectionAlert: () => Promise.resolve(),
+            sendErrorAlert: () => Promise.resolve(),
+        };
+
+        const useCase = new ReplicateTradeUseCase(apiClient, executor, notifier);
+
+        // 1. Po1yamory achète Hornets sur le même conditionId que RN1 (qui détient déjà Clippers à $10 max!) -> AUTORISÉ
+        const polyBuy = await useCase.execute(
+            makeTrade({
+                id: "poly-hornets",
+                targetAddress: whaleB.address,
+                conditionId: SHARED_COND,
+                assetAddress: ASSET_HORNETS,
+                outcomeLabel: "Hornets",
+                price: 0.5,
+            }),
+            whaleB
+        );
+        assertEquals(polyBuy?.status, "FILLED");
+        assertEquals(polyBuy?.costUsdc, 10);
+
+        // 2. RN1 essaie de hedger/flipper sur Hornets alors qu'il détient Clippers -> BLOQUÉ par ACCUMULATION_MARCHE_DESACTIVEE
+        const rn1Flip = await useCase.execute(
+            makeTrade({
+                id: "rn1-flip",
+                targetAddress: whaleA.address,
+                conditionId: SHARED_COND,
+                assetAddress: ASSET_HORNETS,
+                outcomeLabel: "Hornets",
+                price: 0.5,
+            }),
+            whaleA
+        );
+        assertEquals(rn1Flip, null);
+        assertMatch(rejections.at(-1)?.reason ?? "", /ACCUMULATION_MARCHE_DESACTIVEE/);
+
+        // 3. WhaleC essaie d'empiler sur Clippers (exact même outcome détenu par RN1) -> BLOQUÉ (évite concentration cash multi-baleines sur un même outcome)
+        const whaleCStack = await useCase.execute(
+            makeTrade({
+                id: "whalec-stack",
+                targetAddress: whaleC.address,
+                conditionId: SHARED_COND,
+                assetAddress: ASSET_CLIPPERS,
+                outcomeLabel: "Clippers",
+                price: 0.5,
+            }),
+            whaleC
+        );
+        assertEquals(whaleCStack, null);
+        assertMatch(rejections.at(-1)?.reason ?? "", /ACCUMULATION_MARCHE_DESACTIVEE/);
+
+        // 4. Isolation SELL via ApiBackendClientAdapter.getOpenPosition :
+        //    - WhaleC sans position qui vend Clippers ne liquide PAS RN1 !
+        const wrongWhaleSell = await useCase.execute(
+            makeTrade({
+                id: "whalec-sell",
+                side: "SELL",
+                targetAddress: whaleC.address,
+                conditionId: SHARED_COND,
+                assetAddress: ASSET_CLIPPERS,
+            }),
+            whaleC
+        );
+        assertEquals(wrongWhaleSell, null);
+        assertEquals(filledSells.length, 0);
+
+        //    - Po1yamory qui vend Hornets ferme UNIQUEMENT sa position Hornets (pas RN1/Clippers même si Clippers est en tête de liste !)
+        const polySell = await useCase.execute(
+            makeTrade({
+                id: "poly-sell",
+                side: "SELL",
+                targetAddress: whaleB.address,
+                conditionId: SHARED_COND,
+                assetAddress: ASSET_HORNETS,
+            }),
+            whaleB
+        );
+        assertEquals(polySell?.status, "FILLED");
+        assertEquals(filledSells, [
+            { posId: "pos-buy-poly-hornets", asset: ASSET_HORNETS, target: whaleB.address },
+        ]);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+Deno.test("PolymarketApiTrackerAdapter & HybridTrackerAdapter - isole detectedTradeId et déduplication quand deux baleines partagent le même transaction_hash sans id", async () => {
+    const origFetch = globalThis.fetch;
+    const rn1Addr = "0x2005d16a84ceefa912d4e380cd32e7ff827875ea";
+    const f0Addr = "0xf0e9c339e5006231de664d025eee0ec172221a15";
+    const sharedTx = "0xddd70a6e8dae9eb9da08cb16629a058757443853449862ae20deede0ca1ca563";
+    const sharedCond = "0x56c5f19d62034ac066611d5df04632540c8039a09954ab6568f99a034544dd0c";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    try {
+        globalThis.fetch = (async (input: string | URL | Request) => {
+            const url = new URL(
+                typeof input === "string"
+                    ? input
+                    : input instanceof URL
+                      ? input.toString()
+                      : input.url
+            );
+            const user = url.searchParams.get("user")?.toLowerCase();
+            if (user === rn1Addr) {
+                return new Response(
+                    JSON.stringify({
+                        data: [
+                            {
+                                // Aucun champ `id` comme sur le vrai endpoint Polymarket /v2/activity
+                                timestamp: nowSec + 10,
+                                type: "TRADE",
+                                side: "BUY",
+                                price: 0.44,
+                                size: 245,
+                                usdc_size: 107.8,
+                                condition_id: sharedCond,
+                                token_id:
+                                    "51991181857353131000631792346759342527329856357684984826435122787033046396571",
+                                outcome: "Pelicans",
+                                outcome_index: 1,
+                                title: "Knicks vs. Pelicans",
+                                slug: "nba-nyk-nop-2026-12-16",
+                                transaction_hash: sharedTx,
+                            },
+                        ],
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } }
+                );
+            }
+            return new Response(
+                JSON.stringify({
+                    data: [
+                        {
+                            timestamp: nowSec + 10,
+                            type: "TRADE",
+                            side: "BUY",
+                            price: 0.56,
+                            size: 16531.64,
+                            usdc_size: 9461.39,
+                            condition_id: sharedCond,
+                            token_id:
+                                "42112985145754355448518103762459185770000254829836557067660456370819126968315",
+                            outcome: "Knicks",
+                            outcome_index: 0,
+                            title: "Knicks vs. Pelicans",
+                            slug: "nba-nyk-nop-2026-12-16",
+                            transaction_hash: sharedTx,
+                        },
+                        {
+                            timestamp: nowSec + 11,
+                            type: "TRADE",
+                            side: "BUY",
+                            price: 0.57,
+                            size: 500,
+                            usdc_size: 285,
+                            condition_id: sharedCond,
+                            token_id:
+                                "42112985145754355448518103762459185770000254829836557067660456370819126968315",
+                            outcome: "Knicks",
+                            outcome_index: 0,
+                            title: "Knicks vs. Pelicans",
+                            slug: "nba-nyk-nop-2026-12-16",
+                            transaction_hash: sharedTx,
+                        },
+                    ],
+                }),
+                { status: 200, headers: { "content-type": "application/json" } }
+            );
+        }) as typeof globalThis.fetch;
+
+        const apiTracker = new PolymarketApiTrackerAdapter(
+            "https://data-api.polymarket.com",
+            60_000
+        );
+        const hybrid = new HybridTrackerAdapter(apiTracker, null);
+        const received: DetectedTrade[] = [];
+        let markDone!: () => void;
+        const done = new Promise<void>((resolve) => {
+            markDone = resolve;
+        });
+
+        await hybrid.start(
+            [
+                makeTarget({ id: "t-rn1", address: rn1Addr, alias: "RN1" }),
+                makeTarget({ id: "t-f0", address: f0Addr, alias: "0xF0e9c3" }),
+            ],
+            async (t) => {
+                received.push(t);
+                if (received.length === 3) markDone();
+            }
+        );
+        await done;
+        await hybrid.stop();
+
+        assertEquals(received.length, 3);
+        const uniqueIds = new Set(received.map((t) => t.id));
+        assertEquals(
+            uniqueIds.size,
+            3,
+            "Chaque fill/baleine sur un même txHash doit avoir un id distinct"
+        );
+        for (const t of received) {
+            assertEquals(t.id.length <= 200, true);
+        }
+        assertEquals(
+            received.some(
+                (t) => t.targetAddress.toLowerCase() === rn1Addr && t.outcomeLabel === "Pelicans"
+            ),
+            true
+        );
+        assertEquals(
+            received.filter(
+                (t) => t.targetAddress.toLowerCase() === f0Addr && t.outcomeLabel === "Knicks"
+            ).length,
+            2
+        );
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+Deno.test("ReplicateTradeUseCase & ApiBackendClientAdapter - hasExecutedTrade isole par baleine/asset sur un même transactionHash en mode LIVE", async () => {
+    const origFetch = globalThis.fetch;
+    const whaleA = makeTarget({
+        id: "live-rn1",
+        address: "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
+        alias: "RN1",
+        simulationMode: false,
+    });
+    const whaleB = makeTarget({
+        id: "live-f0",
+        address: "0xf0e9c339e5006231de664d025eee0ec172221a15",
+        alias: "0xF0e9c3",
+        simulationMode: false,
+    });
+
+    const ASSET_PELICANS =
+        "51991181857353131000631792346759342527329856357684984826435122787033046396571";
+    const ASSET_KNICKS =
+        "42112985145754355448518103762459185770000254829836557067660456370819126968315";
+    const SHARED_TX = "0xddd70a6e8dae9eb9da08cb16629a058757443853449862ae20deede0ca1ca563";
+
+    const dbTrades: ExecutedTrade[] = [];
+    let buyExecutions = 0;
+
+    try {
+        globalThis.fetch = (async (input: string | URL | Request) => {
+            const url = new URL(
+                typeof input === "string"
+                    ? input
+                    : input instanceof URL
+                      ? input.toString()
+                      : input.url
+            );
+            if (url.pathname === "/api/trades/exists") {
+                const detId = url.searchParams.get("detectedTradeId");
+                const txHash = url.searchParams.get("transactionHash");
+                const targetAddress = url.searchParams.get("targetAddress")?.toLowerCase();
+                const assetAddress = url.searchParams.get("assetAddress")?.toLowerCase();
+                const exists = dbTrades.some((t) => {
+                    if (t.isDryRun !== false || t.status !== "FILLED") return false;
+                    if (targetAddress && t.targetAddress.toLowerCase() !== targetAddress) {
+                        return false;
+                    }
+                    const matchesDet = Boolean(detId && t.detectedTradeId === detId);
+                    const matchesTx = Boolean(
+                        txHash &&
+                            t.transactionHash === txHash &&
+                            (!assetAddress ||
+                                (t.assetAddress?.toLowerCase() ?? "") === assetAddress)
+                    );
+                    return matchesDet || matchesTx;
+                });
+                return new Response(JSON.stringify({ success: true, data: { exists } }), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                });
+            }
+            return new Response(JSON.stringify({ success: true, data: [] }), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+            });
+        }) as typeof globalThis.fetch;
+
+        const realClient = new ApiBackendClientAdapter("http://api:3000", "bot-key");
+        const config: RiskConfig = {
+            ...DEFAULT_RISK_CONFIG,
+            dryRun: false,
+            isBotRunning: true,
+            sizingMode: "FIXED_USDC",
+            fixedTradeAmountUsdc: 8,
+            maxCapPerTradeUsdc: 10,
+            allowMarketAccumulation: false,
+            buyCooldownSeconds: 0,
+        };
+
+        const apiClient: IApiClientPort = {
+            getActiveTargets: () => Promise.resolve([whaleA, whaleB]),
+            getBotConfig: () => Promise.resolve(config),
+            getOpenPosition: () => Promise.resolve(null),
+            getAllOpenPositions: () => Promise.resolve([]),
+            getMetrics: () =>
+                Promise.resolve({
+                    realizedPnlUsdc: 0,
+                    dailyRealizedPnlUsdc: 0,
+                    peakRealizedPnlUsdc: 0,
+                    availableCashUsdc: 200,
+                    initialCapitalUsdc: 200,
+                }),
+            hasExecutedTrade: (detectedTradeId, transactionHash, options) =>
+                realClient.hasExecutedTrade(detectedTradeId, transactionHash, options),
+            recordTrade: (t) => {
+                dbTrades.push(t);
+                return Promise.resolve(t);
+            },
+            sendHeartbeat: () => Promise.resolve(),
+            sendShutdown: () => Promise.resolve(),
+        };
+
+        const liveExecutor: IExecutorPort = {
+            getAvailableBalanceUsdc: () => Promise.resolve(200),
+            getCurrentBestPrice: (tokenId) =>
+                Promise.resolve(tokenId === ASSET_PELICANS ? 0.44 : 0.56),
+            executeBuy: (t, sizeUsdc) => {
+                buyExecutions++;
+                return Promise.resolve({
+                    id: `live_buy_${buyExecutions}`,
+                    detectedTradeId: t.id,
+                    targetAddress: t.targetAddress,
+                    conditionId: t.conditionId,
+                    assetAddress: t.assetAddress,
+                    side: "BUY",
+                    targetPrice: t.price,
+                    executedPrice: 0.5,
+                    slippagePercent: 0,
+                    shares: sizeUsdc / 0.5,
+                    costUsdc: sizeUsdc,
+                    transactionHash: SHARED_TX,
+                    status: "FILLED",
+                    isDryRun: false,
+                    executedAt: Date.now(),
+                });
+            },
+            executeSell: () => Promise.reject(new Error("unused")),
+        };
+
+        const notifier: INotifierPort = {
+            sendBuyAlert: () => Promise.resolve(),
+            sendSellAlert: () => Promise.resolve(),
+            sendRejectionAlert: () => Promise.resolve(),
+            sendErrorAlert: () => Promise.resolve(),
+        };
+
+        const useCase = new ReplicateTradeUseCase(apiClient, liveExecutor, notifier);
+
+        const tradeA = makeTrade({
+            id: `det_${SHARED_TX}_a`,
+            targetAddress: whaleA.address,
+            assetAddress: ASSET_PELICANS,
+            outcomeLabel: "Pelicans",
+            price: 0.44,
+            transactionHash: SHARED_TX,
+        });
+        const tradeB = makeTrade({
+            id: `det_${SHARED_TX}_b`,
+            targetAddress: whaleB.address,
+            assetAddress: ASSET_KNICKS,
+            outcomeLabel: "Knicks",
+            price: 0.56,
+            transactionHash: SHARED_TX,
+        });
+
+        const execA = await useCase.execute(tradeA, whaleA);
+        assertEquals(execA?.status, "FILLED");
+        assertEquals(buyExecutions, 1);
+
+        // Sans propagation targetAddress/assetAddress dans hasExecutedTrade, WhaleB serait bloqué à tort par SHARED_TX
+        const execB = await useCase.execute(tradeB, whaleB);
+        assertEquals(execB?.status, "FILLED");
+        assertEquals(buyExecutions, 2);
+
+        // Même baleine rejouant le même trade -> bloqué par hasExecutedTrade
+        const dupA = await useCase.execute(tradeA, whaleA);
+        assertEquals(dupA, null);
+        assertEquals(buyExecutions, 2);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
 });
